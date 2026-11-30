@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -28,12 +28,14 @@ test('encrypted snapshots, cross-instance lease, restore, and lock invalidation'
     await assert.rejects(source.replace(empty, []), { code: 'vault_conflict' })
     const ciphertext = await readFile(path, 'utf8')
     assert(!ciphertext.includes(device.credential.value))
-    assert.equal((await stat(path)).mode & 0o777, 0o600)
-    await assert.rejects(second.unlock(passphrase), { code: 'vault_conflict' })
+    if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+    await assert.rejects(second.unlock('wrong fixture passphrase'), { code: 'vault_in_use' })
+    await assert.rejects(source.unlock(passphrase), { code: 'vault_already_unlocked' })
     assert.throws(() => { source.devices()[0].credential.value = 'mutated' }, TypeError)
 
     const archive = await source.backup(backupPassphrase)
     assert(!archive.includes(device.credential.value))
+    await assert.rejects(source.restore(archive, backupPassphrase), { code: 'restore_target_not_empty' })
     await target.initialize(passphrase)
     const broken = JSON.parse(archive)
     broken.tag = broken.tag.replace(/^./, (ch) => ch === 'A' ? 'B' : 'A')
@@ -45,6 +47,12 @@ test('encrypted snapshots, cross-instance lease, restore, and lock invalidation'
     assert.deepEqual(target.devices(), [{ ...device, label: 'restored' }])
 
     await source.lock()
+    await assert.rejects(stat(source.leasePath), { code: 'ENOENT' })
+    // 模拟被强制退出的旧版本留下的空锁文件。
+    await writeFile(source.leasePath, '', { flag: 'wx', mode: 0o600 })
+    await assert.rejects(second.unlock(passphrase), { code: 'vault_in_use' })
+    assert.equal(await readFile(path, 'utf8'), ciphertext)
+    await rename(source.leasePath, join(root, 'saved.lock'))
     await assert.rejects(second.unlock('wrong fixture passphrase'), { code: 'vault_invalid' })
     const interrupted = second.unlock(passphrase)
     const locking = second.lock()

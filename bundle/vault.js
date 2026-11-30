@@ -144,18 +144,23 @@ export class Vault {
   async #acquire() {
     await this.#checkDirectory(true)
     try { this.#lease = await open(this.leasePath, 'wx', 0o600) }
-    catch (error) { throw vaultError(error.code === 'EEXIST' ? 'vault_conflict' : 'vault_io') }
+    catch (error) { throw vaultError(error.code === 'EEXIST' ? 'vault_in_use' : 'vault_io') }
   }
 
   async #release() {
     if (!this.#lease) return
     const lease = this.#lease
     this.#lease = undefined
+    let own
+    try { own = await lease.stat({ bigint: true }) }
+    finally { await lease.close() }
+    // 文件仍由 wx 占位至 unlink，其他实例在此期间无法取得锁。先关闭句柄，避免 Windows 文件系统拒绝删除仍打开的文件。
     try {
-      const own = await lease.stat()
-      const now = await lstat(this.leasePath)
+      const now = await lstat(this.leasePath, { bigint: true })
       if (own.dev === now.dev && own.ino === now.ino) await unlink(this.leasePath)
-    } finally { await lease.close() }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw vaultError('vault_lock_cleanup_failed')
+    }
   }
 
   async #commit(text, epoch) {
@@ -182,7 +187,7 @@ export class Vault {
     const epoch = this.#epoch
     return this.#serial(async () => {
       if (epoch !== this.#epoch) throw vaultError('vault_locked')
-      if (this.#key) throw vaultError('vault_conflict')
+      if (this.#key) throw vaultError(create ? 'vault_exists' : 'vault_already_unlocked')
       await this.#acquire()
       let key
       try {
@@ -272,7 +277,7 @@ export class Vault {
   async restore(text, passphrase, transform = (devices) => devices) {
     const epoch = this.#epoch
     await this.#serial(async () => {
-      if (this.devices().length) throw vaultError('vault_conflict')
+      if (this.devices().length) throw vaultError('restore_target_not_empty')
       const env = envelopeOf(text, 'backup')
       const key = await passwordKey(passphrase, env.saltBytes)
       let next

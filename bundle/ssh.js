@@ -5,7 +5,9 @@ const { Client, utils } = ssh2
 
 export const OUTPUT_BYTES = 8192
 export const EXEC_MS = 30_000
+export const MAX_EXEC_MS = 120_000
 const HANDSHAKE_MS = 5000
+const OUTPUT_OMISSION = '\n[... output omitted ...]\n'
 
 export function pinBytes(fingerprint) {
   if (typeof fingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) return null
@@ -33,32 +35,70 @@ export function remoteCommand(command, workdir) {
   return `cd ${quoted} || exit 125\n${command}`
 }
 
-function collect() {
-  const buffer = Buffer.alloc(OUTPUT_BYTES)
+function fitText(text, limit, keepTail = false) {
+  if (Buffer.byteLength(text) <= limit) return text
+  // 无效字节解码后可能膨胀，按完整码点保留预算内的内容。
   let size = 0
+  let boundary = keepTail ? text.length : 0
+  const chars = Array.from(text)
+  if (keepTail) chars.reverse()
+  for (const char of chars) {
+    size += Buffer.byteLength(char)
+    if (size > limit) break
+    boundary += keepTail ? -char.length : char.length
+  }
+  return keepTail ? text.slice(boundary) : text.slice(0, boundary)
+}
+
+function collect() {
+  const prefix = Buffer.alloc(OUTPUT_BYTES)
+  const available = OUTPUT_BYTES - Buffer.byteLength(OUTPUT_OMISSION)
+  const headLimit = Math.floor(available / 2)
+  const tail = Buffer.alloc(available - headLimit)
+  let size = 0
+  let cursor = 0
   let truncated = false
   return {
     append(chunk) {
-      const count = Math.min(chunk.length, buffer.length - size)
-      chunk.copy(buffer, size, 0, count)
+      const count = Math.min(chunk.length, prefix.length - size)
+      chunk.copy(prefix, size, 0, count)
       size += count
       truncated ||= count < chunk.length
+      const suffix = chunk.subarray(Math.max(0, chunk.length - tail.length))
+      const first = Math.min(suffix.length, tail.length - cursor)
+      suffix.copy(tail, cursor, 0, first)
+      suffix.copy(tail, 0, first)
+      cursor = (cursor + suffix.length) % tail.length
     },
     result() {
-      // 流始终排空。UTF-8 在截断处不补入超出预算的替换字符。
-      const input = buffer.subarray(0, size)
-      let text = new TextDecoder().decode(input, { stream: truncated })
-      while (Buffer.byteLength(text) > OUTPUT_BYTES) {
-        text = text.slice(0, -1)
-        truncated = true
+      if (!truncated) {
+        const text = new TextDecoder().decode(prefix.subarray(0, size))
+        if (Buffer.byteLength(text) <= OUTPUT_BYTES) return { text, truncated: false }
       }
-      return { text, truncated }
+      // 解码膨胀也可能触发截断，此时头尾的原始字节不能重叠。
+      const headSize = Math.min(headLimit, Math.floor(size / 2))
+      const head = new TextDecoder().decode(prefix.subarray(0, headSize), { stream: true })
+      const tailSize = Math.min(tail.length, size - headSize)
+      const ordered = Buffer.concat([tail.subarray(cursor), tail.subarray(0, cursor)])
+      let start = ordered.length - tailSize
+      // 跳过切分造成的 UTF-8 续字节，避免人为引入替换字符。
+      const boundary = start + 3
+      while (start < boundary && (ordered[start] & 0xc0) === 0x80) start++
+      const suffix = new TextDecoder('utf-8', { ignoreBOM: true }).decode(ordered.subarray(start))
+      return { text: fitText(head, headLimit) + OUTPUT_OMISSION + fitText(suffix, tail.length, true), truncated: true }
     },
   }
 }
 
 export function result(status, start = performance.now()) {
-  return { status, exitCode: null, exitSignal: null, stdout: '', stderr: '', stdoutTruncated: false, stderrTruncated: false, elapsedMs: Math.max(0, Math.round(performance.now() - start)) }
+  return {
+    status, exitCode: null, exitSignal: null, stdout: '', stderr: '', stdoutTruncated: false, stderrTruncated: false,
+    elapsedMs: Math.max(0, Math.round(performance.now() - start)),
+    ...(status === 'timed_out' ? {
+      remoteState: 'unknown',
+      message: 'The local wait timed out. The remote command may still be running or may already have changed the device. Check the remote state before retrying.',
+    } : {}),
+  }
 }
 
 function connectionOptions(device, auth, pin, onMismatch) {
