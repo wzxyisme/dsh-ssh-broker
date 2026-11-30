@@ -80,6 +80,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         assert.doesNotMatch(description, /\p{Script=Han}/u)
       }
     }
+    assert.equal(tools.get(toolNames.exec).tool.parameters.additionalProperties, false)
     assert.match(tools.get(toolNames.exec).tool.parameters.properties.workdir.description, /Absolute.*empty string/)
     assert.match(tools.get(toolNames.upload).tool.parameters.properties.attachment.description, /exactly one of attachment or workspacePath/)
     assert.deepEqual(await list(first.id), { devices: [] })
@@ -186,8 +187,9 @@ test('SSH composer confines task admission to the live receiving session and sel
       const publicKey = utils.parseKey(hostKey).getPublicSSH()
       const fingerprint = `SHA256:${createHash('sha256').update(publicKey).digest('base64').slice(0, -1)}`
       const password = 'loopback-fixture-only'
-      const stdout = `stdout marker\n${'x'.repeat(8192)}`
+      const stdout = Buffer.from(`stdout marker\n${'界'.repeat(4096)}\nSTDOUT_END`)
       const stderr = 'stderr marker\n'
+      const noisyStderr = Buffer.concat([Buffer.from('stderr start\n'), Buffer.alloc(5000, 0xff), Buffer.from('\nSTDERR_END')])
       const server = new Server({ hostKeys: [hostKey] }, (client) => {
         client.on('error', () => {})
         client.on('authentication', (auth) => {
@@ -209,9 +211,16 @@ test('SSH composer confines task admission to the live receiving session and sel
               stream.end()
               return
             }
-            if (command !== 'timeout-test') return rejectExec()
+            if (command !== 'timeout-test' && command !== 'invalid-utf8') return rejectExec()
             const stream = acceptExec()
-            stream.write(stdout)
+            if (command === 'invalid-utf8') {
+              stream.stderr.write(noisyStderr)
+              stream.exit(1)
+              stream.end()
+              return
+            }
+            stream.write(stdout.subarray(0, 4100))
+            stream.write(stdout.subarray(4100))
             stream.stderr.write(stderr)
             // 保持通道开启，让插件自己的超时结束本次调用。
           })
@@ -257,7 +266,25 @@ test('SSH composer confines task admission to the live receiving session and sel
           assert.equal((await runShell({ workdir })).status, 'invalid_workdir')
         }
         assert.equal((await runShell({ command: ' ' })).status, 'invalid_command')
-        assert.equal((await runShell({ session: 'bad-id' })).status, 'invalid_arguments')
+        const badSession = await runShell({ session: 'bad-id' })
+        assert.equal(badSession.status, 'invalid_arguments')
+        assert.match(badSession.message, /session/)
+        const extra = await runShell({ description: 'not a parameter' })
+        assert.equal(extra.status, 'invalid_arguments')
+        assert.deepEqual(extra.unknownFields, ['description'])
+        assert.deepEqual(extra.allowedFields, ['session', 'command', 'workdir', 'timeoutMs'])
+        for (const timeoutMs of [0, 120_001]) {
+          const invalid = await runShell({ timeoutMs })
+          assert.equal(invalid.status, 'invalid_arguments')
+          assert.match(invalid.message, /timeoutMs/)
+        }
+        await assert.rejects(runShell({ timeoutMs: 1.5 }), /timeoutMs/)
+        const noisy = await runShell({ command: 'invalid-utf8' })
+        assert.equal(noisy.exitCode, 1)
+        assert.equal(noisy.stderrTruncated, true)
+        assert(Buffer.byteLength(noisy.stderr) <= 8192)
+        assert.match(noisy.stderr, /^stderr start\n[\s\S]*output omitted[\s\S]*\nSTDERR_END$/)
+        assert.equal(noisy.remoteState, undefined)
         const missing = await runShell({ workdir: '/missing-dir' })
         assert.equal(missing.status, 'exited')
         assert.equal(missing.exitCode, 125)
@@ -266,22 +293,30 @@ test('SSH composer confines task admission to the live receiving session and sel
         let expire
         // 只手动触发插件的执行超时，SSH 握手和清理仍使用真实计时器。
         t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
-          if (delay === 30_000) expire = () => callback(...args)
+          if (delay === 30_000 || delay === 120_000) expire = { delay, run: () => callback(...args) }
           return originalSetTimeout(callback, delay, ...args)
         })
-        const delivered = once(received, 'complete', { signal: AbortSignal.timeout(5000) })
-        execution = tools.get(toolNames.exec).tool.execute({ session, command: 'timeout-test' }, { agent: first, signal: controller.signal })
-        await delivered
-        expire()
-        const output = await execution
-        assert.equal(output.status, 'timed_out')
-        assert.equal(output.exitCode, null)
-        assert.equal(output.exitSignal, null)
-        assert.equal(output.stdout.length, 8192)
-        assert.equal(output.stdout, stdout.slice(0, 8192))
-        assert.equal(output.stderr, stderr)
-        assert.equal(output.stdoutTruncated, true)
-        assert.equal(output.stderrTruncated, false)
+        for (const timeoutMs of [undefined, 120_000]) {
+          expire = undefined
+          const delivered = once(received, 'complete', { signal: AbortSignal.timeout(5000) })
+          const tool = tools.get(toolNames.exec).tool
+          execution = tool.execute({ session, command: 'timeout-test', ...(timeoutMs === undefined ? {} : { timeoutMs }) }, { agent: first, signal: controller.signal })
+          await delivered
+          assert.equal(expire?.delay, timeoutMs ?? 30_000)
+          assert.equal((await runShell({})).status, 'busy')
+          expire.run()
+          const output = await execution
+          assert.equal(output.status, 'timed_out')
+          assert.equal(output.exitCode, null)
+          assert.equal(output.exitSignal, null)
+          assert.equal(output.remoteState, 'unknown')
+          assert.match(output.message, /Check the remote state before retrying/)
+          assert(Buffer.byteLength(output.stdout) <= 8192)
+          assert.match(output.stdout, /^stdout marker\n界+\n\[\.\.\. output omitted \.\.\.\]\n界+\nSTDOUT_END$/)
+          assert.equal(output.stderr, stderr)
+          assert.equal(output.stdoutTruncated, true)
+          assert.equal(output.stderrTruncated, false)
+        }
         await send({ action: 'revoke', id: session })
       } finally {
         controller.abort()
