@@ -64,6 +64,7 @@ test('SSH composer confines task admission to the live receiving session and sel
     return data
   }
   const list = (agentId) => send({ action: 'composer', agentId })
+  const authorizationStatus = (agentId) => send({ action: 'authorizationStatus', agentId })
   const authorize = (id, agent, fields = {}) => send({ action: 'grant', deviceId: id, agentId: agent.id, ttlSeconds: 300, confirm: true, ...fields })
   const submit = (rawInput, fields = {}) => command.handler({ agent: first, rawInput, attachments: [], signal: new AbortController().signal, ...fields })
   const choose = (device, task) => ` --device ${device.selection} -- ${task}`
@@ -85,6 +86,10 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.match(tools.get(toolNames.upload).tool.parameters.properties.attachment.description, /exactly one of attachment or workspacePath/)
     assert.deepEqual(await list(first.id), { devices: [] })
     assert.throws(() => submit('读取系统信息'), /没有有效的 SSH 授权/)
+    assert.deepEqual(await authorizationStatus(first.id), { vault: 'uninitialized', devices: [], active: true, grants: [], busy: false })
+    for (const agentId of [undefined, null, 123, '', '   ', 'a'.repeat(257)]) {
+      assert.deepEqual(await send({ action: 'authorizationStatus', agentId }, 400), { error: 'invalid_request' })
+    }
     await send({ action: 'initialize', passphrase: 'local fixture passphrase' })
     for (const port of [2224, 2225]) {
       await send({ action: 'configure', host: '127.0.0.1', port, username: 'fixture', label: '同名设备',
@@ -92,9 +97,31 @@ test('SSH composer confines task admission to the live receiving session and sel
         credential: { kind: 'password', value: 'fixture-only-password' }, confirmFingerprint: true })
     }
     const state = () => send({ action: 'status' })
-    const [{ id: a }, { id: b }] = (await state()).devices
-    await authorize(a, first)
+    const { devices } = await state()
+    const [{ id: a, revision: revisionA }, { id: b }] = devices
+    assert.deepEqual(await authorizationStatus(first.id), { vault: 'unlocked', devices, active: true, grants: [], busy: false })
+    assert.deepEqual(Object.keys(devices[0]).sort(), ['fingerprint', 'host', 'id', 'label', 'port', 'revision', 'username', 'verified'])
+    const sidebarGrant = { action: 'grant', deviceId: a, agentId: first.id, duration: 'timed', deviceRevision: revisionA, ttlSeconds: 300 }
+    assert.deepEqual(await send(sidebarGrant, 409), { error: 'invalid_grant' })
+    assert.deepEqual(await send({ ...sidebarGrant, deviceRevision: 'old', confirm: true }, 409), { error: 'stale_device' })
+    assert.deepEqual((await authorizationStatus(first.id)).grants, [])
+    await send({ ...sidebarGrant, confirm: true })
     await authorize(b, second, { shell: false, transferDirectory: '/inbox' })
+    const [scopedShellGrant] = (await authorizationStatus(first.id)).grants
+    const [scopedTransferGrant] = (await authorizationStatus(second.id)).grants
+    assert.deepEqual((await authorizationStatus(first.id)).grants.map(({ deviceId, agentId, status }) => [deviceId, agentId, status]), [[a, first.id, 'active']])
+    assert.deepEqual((await authorizationStatus(second.id)).grants.map(({ deviceId, agentId, status }) => [deviceId, agentId, status]), [[b, second.id, 'active']])
+    assert(scopedShellGrant.shell)
+    assert.equal(scopedTransferGrant.transferDirectory, '/inbox')
+    for (const agentId of ['unknown', 'draft:fixture']) {
+      assert.deepEqual(await authorizationStatus(agentId), { vault: 'unlocked', devices: [], active: false, grants: [], busy: false })
+    }
+    assert.deepEqual(await send({ action: 'authorizationStatus', agentId: first.id }, 403, 'http://foreign.example'), { error: 'forbidden' })
+    assert.deepEqual(await send({ action: 'revoke', id: scopedTransferGrant.id, agentId: first.id }, 409), { error: 'invalid_grant' })
+    agents.set(first.id, { ...first })
+    assert.deepEqual((await authorizationStatus(first.id)).grants, [])
+    assert.deepEqual(await send({ action: 'revoke', id: scopedShellGrant.id, agentId: first.id }, 409), { error: 'invalid_grant' })
+    agents.set(first.id, first)
     const [shell] = (await list(first.id)).devices
     const [other] = (await list(second.id)).devices
     assert.deepEqual(Object.keys(shell).sort(), ['label', 'selection', 'shell', 'suffix', 'transfer'])
@@ -106,11 +133,14 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.throws(() => submit('读取系统信息', { signal: AbortSignal.abort() }), { name: 'AbortError' })
     assert.equal(messages.length, 0)
     const shellGrant = (await state()).grants.find(({ deviceId }) => deviceId === a)
+    assert.equal(scopedShellGrant.id, shellGrant.id)
     assert.equal(submit('读取系统信息').kind, 'success')
     assert.match(messages[0].content[0].text, new RegExp(shellGrant.id))
     assert.match(messages[0].content[0].text, /dsh_ssh_broker_exec/)
     assert.doesNotMatch(messages[0].content[0].text, /dsh_ssh_broker_upload|fixture-only-password/)
-    await send({ action: 'revoke', id: (await state()).grants.find(({ deviceId }) => deviceId === b).id })
+    assert.deepEqual(await send({ action: 'revoke', id: scopedTransferGrant.id, agentId: second.id }), { revoked: true })
+    assert.deepEqual((await authorizationStatus(second.id)).grants, [])
+    assert.equal((await authorizationStatus(first.id)).grants[0].id, shellGrant.id)
     await authorize(b, first, { shell: false, transferDirectory: '/inbox' })
     assert.throws(() => submit('读取系统信息'), /多台已授权设备/)
     const transfer = (await list(first.id)).devices.find((device) => device.transfer)
@@ -138,6 +168,7 @@ test('SSH composer confines task admission to the live receiving session and sel
       const deviceRevision = (await state()).devices.find(({ id }) => id === a).revision
       const sessionGrant = { action: 'grant', deviceId: a, agentId: first.id, duration: 'session', deviceRevision, confirm: true }
       assert.deepEqual(await send(sessionGrant, 409), { error: 'invalid_grant' })
+      assert.deepEqual(await send({ ...sessionGrant, confirmSession: true, deviceRevision: undefined }, 409), { error: 'stale_device' })
       assert.deepEqual(await send({ ...sessionGrant, confirmSession: true, deviceRevision: 'old' }, 409), { error: 'stale_device' })
       assert.deepEqual(await send({ ...sessionGrant, confirmSession: true, ttlSeconds: 300 }, 409), { error: 'invalid_grant' })
       assert.deepEqual(await send({ ...sessionGrant, duration: 'timed', ttlSeconds: 901 }, 409), { error: 'invalid_grant' })
@@ -160,9 +191,9 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert.deepEqual(await list(second.id), { devices: [] })
       assert.equal((await state()).grants.find(({ id }) => id === active.find(({ deviceId }) => deviceId === b).id).status, 'session_closed')
       t.mock.timers.tick(idleMs - 1)
-      assert.equal((await state()).vault, 'unlocked')
+      assert.equal((await authorizationStatus(second.id)).vault, 'unlocked')
       t.mock.timers.tick(1)
-      assert.equal((await state()).vault, 'locked')
+      assert.deepEqual(await authorizationStatus(second.id), { vault: 'locked', devices: [], active: true, grants: [], busy: false })
       await send({ action: 'unlock', passphrase })
       await authorize(a, first, { ttlSeconds: 1 })
       t.mock.timers.tick(1000)
@@ -176,9 +207,10 @@ test('SSH composer confines task admission to the live receiving session and sel
       await dispose()
       assert.equal(tools.size, 0)
       apply(ctx, { device: { get: () => ({}) } })
-      assert.equal((await state()).vault, 'locked')
+      assert.deepEqual(await authorizationStatus(first.id), { vault: 'locked', devices: [], active: true, grants: [], busy: false })
       assert.deepEqual((await state()).grants, [])
       await send({ action: 'unlock', passphrase })
+      assert.deepEqual(await authorizationStatus(first.id), { vault: 'unlocked', devices, active: true, grants: [], busy: false })
       assert.deepEqual(await list(first.id), { devices: [] })
     })
 
@@ -289,6 +321,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         const entered = once(reached, 'auth', { signal: AbortSignal.timeout(5000) })
         const pending = send(waiting)
         await entered
+        assert.equal((await authorizationStatus(first.id)).busy, true)
         assert.deepEqual(await send(waiting, 409), { error: 'busy' })
         await send({ action: 'lock' })
         assert.deepEqual(await pending, { status: 'vault_locked' })

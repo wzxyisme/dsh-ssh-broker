@@ -26,6 +26,7 @@ const transferFailures = new Set(['file_too_large', 'remote_directory_changed', 
   'uploaded_cleanup_pending', 'invalid_pin', 'host_key_mismatch', 'transport_error', 'connection_error', 'sftp_unavailable',
   'workspace_unavailable', 'workspace_file_not_found', 'workspace_not_regular_file', 'workspace_file_changed',
   'replace_unsupported', 'replace_commit_unknown', 'replace_metadata_mismatch'])
+const validAgentId = (id) => typeof id === 'string' && id.length <= 256 && id.trim().length > 0
 const labelValid = (label) => typeof label === 'string' && label === label.trim() && label.length > 0 && label.length <= 64 && !/[\x00-\x1f\x7f]/.test(label)
 const reply = (body, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
 const fail = (code, status = 400) => reply({ error: code }, status)
@@ -169,11 +170,12 @@ export function apply(ctx, config) {
     idle.unref?.()
   }
 
-  function current(grant) {
+  function current(grant, { settle = true } = {}) {
     if (!grant || grant.status !== 'active' || closed) return false
-    if (grant.deadline !== null && performance.now() >= grant.deadline) end(grant, 'expired')
-    else if (ctx.agents.get(grant.agentId) !== grant.agent) end(grant, 'session_closed')
-    return grant.status === 'active'
+    const reason = grant.deadline !== null && performance.now() >= grant.deadline ? 'expired'
+      : ctx.agents.get(grant.agentId) !== grant.agent ? 'session_closed' : undefined
+    if (reason && settle) end(grant, reason)
+    return reason === undefined
   }
 
   function legacyDevice() {
@@ -186,30 +188,49 @@ export function apply(ctx, config) {
     return cleanCredential(record.payload)
   }
 
+  function visibleVault(state) {
+    if (state !== 'unlocked') return { state, devices: [] }
+    try { return { state, devices: vault.devices() } }
+    catch { return { state: 'locked', devices: [] } }
+  }
+
+  function publicGrant({ id, deviceId, deviceLabel, agentId, status, deadline, shell, transferDirectory, includeSubdirectories }) {
+    return {
+      id, deviceId, deviceLabel, agentId, status, shell, transferDirectory, includeSubdirectories,
+      duration: deadline === null ? 'session' : 'timed',
+      remainingMs: deadline === null ? null : status === 'active' ? Math.max(0, Math.ceil(deadline - performance.now())) : 0,
+      busy: operations.get(deviceId)?.grant.id === id,
+    }
+  }
+
   async function snapshot() {
     for (const grant of grants.values()) current(grant)
     const old = legacyDevice()
     const credentialConfigured = old ? (await ctx.credentials.describeRecord(`ssh-broker/${old.id}`)).configured : false
-    const state = await vault.status()
-    let unlocked = []
-    let visibleState = state
-    if (state === 'unlocked') {
-      try { unlocked = vault.devices() }
-      catch { visibleState = 'locked' }
-    }
+    const { state, devices } = visibleVault(await vault.status())
     return {
-      vault: visibleState,
-      devices: unlocked.map(publicDevice),
+      vault: state,
+      devices: devices.map(publicDevice),
       legacy: old ? { ...old, credentialConfigured } : null,
-      cleanupPending: Boolean(old && unlocked.some((device) => device.id === old.id && device.migrated === true)),
+      cleanupPending: Boolean(old && devices.some((device) => device.id === old.id && device.migrated === true)),
       sessions: ctx.agents.list().slice(-100).map(({ id }) => id),
-      grants: [...grants.values()].reverse().map(({ id, deviceId, deviceLabel, agentId, status, deadline, shell, transferDirectory, includeSubdirectories }) => ({
-        id, deviceId, deviceLabel, agentId, status, shell, transferDirectory, includeSubdirectories,
-        duration: deadline === null ? 'session' : 'timed',
-        remainingMs: deadline === null ? null : status === 'active' ? Math.max(0, Math.ceil(deadline - performance.now())) : 0,
-        busy: operations.get(deviceId)?.grant.id === id,
-      })),
+      grants: [...grants.values()].reverse().map(publicGrant),
       audit: audit.slice(), busy: Boolean(management),
+    }
+  }
+
+  async function authorizationStatus(agentId) {
+    const { state, devices } = visibleVault(await vault.status())
+    const agent = closed ? undefined : ctx.agents.get(agentId)
+    const available = state === 'unlocked' && Boolean(agent)
+    return {
+      vault: state,
+      devices: available ? devices.filter(({ verified }) => verified).map(publicDevice) : [],
+      active: Boolean(agent),
+      // 轮询只观察状态，不能结算授权并由此重置凭据库空闲计时。
+      grants: available ? [...grants.values()].reverse().filter((grant) =>
+        grant.agentId === agentId && grant.agent === agent && current(grant, { settle: false })).map(publicGrant) : [],
+      busy: Boolean(management),
     }
   }
 
@@ -311,13 +332,13 @@ export function apply(ctx, config) {
   function authorize(action) {
     const device = vault.devices().find(({ id }) => id === action.deviceId)
     if (!device?.verified) invalid('not_ready')
-    if (typeof action.agentId !== 'string' || action.agentId.length > 256 || action.confirm !== true) invalid('invalid_grant')
+    if (!validAgentId(action.agentId) || action.confirm !== true) invalid('invalid_grant')
     const sessionDuration = action.duration === 'session'
     if (sessionDuration) {
       if (action.confirmSession !== true || action.ttlSeconds !== undefined) invalid('invalid_grant')
-      if (device.revision !== action.deviceRevision) invalid('stale_device')
     } else if ((action.duration !== undefined && action.duration !== 'timed') ||
         !Number.isInteger(action.ttlSeconds) || action.ttlSeconds < 1 || action.ttlSeconds > 900) invalid('invalid_grant')
+    if ((sessionDuration || Object.hasOwn(action, 'deviceRevision')) && device.revision !== action.deviceRevision) invalid('stale_device')
     const shell = action.shell ?? true
     const { transferDirectory, includeSubdirectories = false } = action
     if (typeof shell !== 'boolean' || (!shell && transferDirectory === undefined) ||
@@ -842,6 +863,10 @@ export function apply(ctx, config) {
         if (action instanceof Response) return action
         if (closed || request.signal.aborted) return fail('unavailable', 503)
         if (action.action === 'status') return reply(await snapshot())
+        if (action.action === 'authorizationStatus') {
+          if (!validAgentId(action.agentId)) return fail('invalid_request')
+          return reply(await authorizationStatus(action.agentId))
+        }
         if (action.action === 'composer') {
           if (typeof action.agentId !== 'string' || action.agentId.length > 256) return fail('invalid_request')
           const choices = composerChoices(ctx.agents.get(action.agentId))
@@ -857,6 +882,8 @@ export function apply(ctx, config) {
         if (action.action === 'lock') { await lock(); return reply({ locked: true }) }
         if (action.action === 'revoke') {
           const grant = grants.get(action.id)
+          if (Object.hasOwn(action, 'agentId') && (!validAgentId(action.agentId) || grant?.agentId !== action.agentId ||
+              ctx.agents.get(action.agentId) !== grant.agent)) return fail('invalid_grant', 409)
           if (!current(grant)) return fail('invalid_grant', 409)
           end(grant, 'revoked')
           return reply({ revoked: true })

@@ -1,6 +1,6 @@
 {
   "name": "dsh-ssh-broker",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "Session-scoped SSH and opt-in SFTP with an encrypted local device vault",
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "license": "MIT",
