@@ -1,9 +1,25 @@
 window.__ModuleLoader__.load({
   id: 'dsh-ssh-broker',
   factory(require) {
-    const { createElement: h, Fragment: ReactFragment, useEffect, useRef, useState } = require('react')
+    const { createElement: h, Fragment: ReactFragment, useEffect, useId, useRef, useState } = require('react')
     const ns = 'ssh-broker-settings'
+    const sidebarId = 'dsh-ssh-broker/authorization'
+    const sidebarKind = 'ssh-broker-authorization'
     const labels = {
+      sidebarTitle: ['SSH access', 'SSH 授权'],
+      sidebarGuide: ['Unlock the vault and grant access to this conversation', '解锁凭据库，为当前会话授权'],
+      sidebarScope: ['Applies only to this conversation.', '授权仅对当前会话生效。'],
+      sidebarCurrent: ['Current conversation', '当前会话'],
+      sidebarInactive: ['This conversation is not active. Open or resume it before granting access.', '此会话尚未激活，请先打开或恢复会话，再授予权限。'],
+      sidebarLocked: ['Unlock the vault to choose a saved device. Unlocking does not grant access.', '解锁后才能选择已保存的设备。解锁不会授予会话权限。'],
+      sidebarSetup: ['Set up a vault and add a device in Settings → SSH devices.', '请先在「设置 → SSH 设备」创建凭据库并添加设备。'],
+      sidebarNoDevices: ['Add a device or verify its fingerprint in Settings → SSH devices.', '请在「设置 → SSH 设备」添加设备或核验主机指纹。'],
+      sidebarUnavailable: ['Could not check SSH access.', '暂时无法读取 SSH 授权状态。'],
+      sidebarActive: ['Active authorizations', '生效中的授权'],
+      sidebarEmpty: ['No active authorization for this conversation.', '当前会话没有生效的授权。'],
+      sidebarCommand: ['To start an SSH task, use /ssh-broker in this conversation.', '在当前会话中使用 /ssh-broker 发起 SSH 任务。'],
+      sidebarUnlocking: ['Unlocking the vault…', '正在解锁凭据库…'],
+      sidebarUpdating: ['Updating authorization…', '正在更新授权…'],
       title: ['SSH devices', 'SSH 设备'], uninitialized: ['Vault not initialized', '凭据库未初始化'], locked: ['Vault locked', '凭据库已上锁'], unlocked: ['Vault unlocked', '凭据库已解锁'],
       initialize: ['Create vault', '创建凭据库'], unlock: ['Unlock', '解锁'], lock: ['Lock and revoke access', '上锁并撤销授权'],
       passphrase: ['Vault passphrase', '凭据库口令'], backupPassphrase: ['Backup passphrase', '备份口令'],
@@ -83,9 +99,9 @@ window.__ModuleLoader__.load({
       statusUnknown: ['Status is unavailable. An existing authorization may still be active.', '暂时无法确认状态。已有授权可能仍然有效。'],
       composerTarget: ['SSH device', 'SSH 设备'],
       composerChoose: ['Choose a device', '请选择设备'],
-      composerNoAccess: ['Grant this conversation access in Settings → SSH devices.', '请在「设置 → SSH 设备」为当前会话授权。'],
+      composerNoAccess: ['Grant this conversation access in the SSH access tab or Settings → SSH devices.', '请在「SSH 授权」侧栏或「设置 → SSH 设备」为当前会话授权。'],
       composerExpired: ['Selected authorization is unavailable', '所选设备的授权已失效'],
-      composerReauthorize: ['The selected authorization expired. Grant access again in Settings → SSH devices.', '所选设备的授权已失效，请在「设置 → SSH 设备」重新授权。'],
+      composerReauthorize: ['The selected authorization expired. Grant access again in the SSH access tab or Settings → SSH devices.', '所选设备的授权已失效，请在「SSH 授权」侧栏或「设置 → SSH 设备」重新授权。'],
       composerLoading: ['Checking SSH authorizations…', '正在检查 SSH 授权…'],
       composerUnavailable: ['Could not check SSH authorizations.', '暂时无法读取 SSH 授权。'],
       composerDraftChanged: ['The draft changed. Select a device again.', '草稿已变更，请重新选择设备。'],
@@ -177,6 +193,25 @@ window.__ModuleLoader__.load({
       @container (min-width: 420px) {
         .dsw-ssh-panel .ssh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .dsw-ssh-panel .ssh-endpoint { grid-template-columns: minmax(0, 2fr) minmax(0, .8fr) minmax(0, 1.4fr); }
+      }
+      .dsw-ssh-panel.dsw-ssh-sidebar {
+        display: block; box-sizing: border-box; width: 100%; max-width: none; height: 100%; overflow: auto;
+        padding: clamp(12px, 4%, 22px); overflow-wrap: anywhere;
+      }
+      .dsw-ssh-sidebar .ssh-sidebar-content { max-width: 38rem; margin-inline: auto; gap: 16px; }
+      .dsw-ssh-sidebar .ssh-card { padding: 12px; }
+      .dsw-ssh-sidebar .ssh-confirm-details { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 10px; }
+      .dsw-ssh-sidebar .ssh-row > .ssh-copy { flex: 1 1 9rem; }
+      .dsw-ssh-sidebar .ssh-action { min-height: 38px; max-width: 100%; }
+      .dsw-ssh-sidebar .ssh-actions > .ssh-action { flex: 1 1 auto; }
+      .dsw-ssh-sidebar .ssh-check { align-items: center; min-height: 38px; }
+      .dsw-ssh-sidebar .ssh-check input { margin-top: 0; }
+      @container (min-width: 360px) {
+        .dsw-ssh-sidebar .ssh-actions > .ssh-action { flex: 0 1 auto; }
+      }
+      @media (pointer: coarse) {
+        .dsw-ssh-sidebar :is(.ssh-action, .ssh-control, .ssh-check) { min-height: 44px; }
+        .dsw-ssh-sidebar .ssh-control { font-size: 16px; }
       }
       .dsw-ssh-composer {
         display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px;
@@ -437,6 +472,257 @@ window.__ModuleLoader__.load({
                 preview.truncated && muted(t('directoryTruncated')))))
     }
 
+    const submitForm = (listener) => (event) => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const data = new FormData(form)
+      for (const name of ['passphrase', 'keyPassphrase', 'value', 'archive']) {
+        const node = form.elements.namedItem(name)
+        if (node) node.value = ''
+      }
+      for (const node of form.querySelectorAll('input[type="checkbox"][required]')) node.checked = false
+      listener(data)
+    }
+
+    function GrantForm({ t, verified, sessions, sessionId, sessionLabel, disabled, busy, mutate, clearNotice }) {
+      const formRef = useRef(null)
+      const transferHelpId = useId()
+      const [deviceSelection, setDeviceSelection] = useState('')
+      const selected = verified.find(({ id }) => id === deviceSelection)
+      const [grantMode, setGrantMode] = useState('shellOnly')
+      const [duration, setDuration] = useState('timed')
+      const [grantReview, setGrantReview] = useState(null)
+      const grantSubmit = useRef(null)
+      const reviewHeading = useRef(null)
+      const returnToGrantForm = useRef(false)
+      useEffect(() => {
+        if (grantReview) reviewHeading.current?.focus()
+      }, [grantReview])
+      useEffect(() => {
+        const target = grantSubmit.current
+        if (grantReview || disabled || !returnToGrantForm.current || !target) return
+        target.focus()
+        if (target.getRootNode().activeElement === target) returnToGrantForm.current = false
+      }, [grantReview, disabled])
+      function resetGrantForm() {
+        formRef.current?.reset()
+        setDeviceSelection('')
+        setGrantMode('shellOnly')
+        setDuration('timed')
+        setGrantReview(null)
+        returnToGrantForm.current = true
+      }
+      function prepareGrant(data) {
+        const device = verified.find(({ id }) => id === data.get('device'))
+        const agentId = sessionId ?? data.get('agent')
+        if (disabled || !device || !sessions.includes(agentId) || !data.has('grant')) return
+        const payload = {
+          action: 'grant', deviceId: device.id, deviceRevision: device.revision, agentId, duration,
+          shell: grantMode !== 'transferOnly', transferDirectory: grantMode === 'shellOnly' ? undefined : data.get('transferDirectory'),
+          includeSubdirectories: grantMode !== 'shellOnly' && data.has('includeSubdirectories'), confirm: true,
+        }
+        if (duration === 'session') {
+          clearNotice()
+          setGrantReview({ payload, device, mode: grantMode })
+        } else {
+          void mutate({ ...payload, ttlSeconds: Number(data.get('ttl')) }, resetGrantForm)
+        }
+      }
+      const reviewCurrent = grantReview && sessions.includes(grantReview.payload.agentId) &&
+        verified.some(({ id, revision }) => id === grantReview.device.id && revision === grantReview.device.revision)
+      const grantForm = h('form', {
+        ref: formRef, className: `${sessionId ? 'ssh-card' : 'ssh-inset'} ssh-stack`, hidden: Boolean(grantReview),
+        onSubmit: submitForm(prepareGrant), onChange: (event) => {
+          if (event.target.name !== 'grant') event.currentTarget.elements.grant.checked = false
+        },
+      },
+        h('h3', null, t('newGrant')),
+        h('div', { className: 'ssh-grid' },
+          field(t('select'), selectField({ name: 'device', required: true, value: selected?.id ?? '', onChange: (event) => { setDeviceSelection(event.target.value); setGrantMode('shellOnly') } },
+            choose('', t('select')), ...verified.map((device) => choose(device.id, `${device.label} · ${describe(device)} · ${device.id.slice(-8)}`)))),
+          !sessionId && field(t('session'), selectField({ name: 'agent', required: true, onChange: () => setGrantMode('shellOnly') },
+            choose('', t('choose')), ...sessions.map((id) => choose(id, sessionLabel(id))))),
+          field(t('grantMode'), selectField({ name: 'grantMode', value: grantMode, onChange: (event) => setGrantMode(event.target.value) },
+            ...['shellOnly', 'transferOnly', 'shellAndTransfer'].map((mode) => choose(mode, t(mode))))),
+          field(t('duration'), selectField({ name: 'duration', value: duration, onChange: (event) => setDuration(event.target.value) },
+            choose('timed', t('timed')), choose('session', t('sessionDuration')))),
+          duration === 'timed' && field(t('ttl'), input('ttl', { type: 'number', min: 1, max: 900, required: true, defaultValue: 300 }))),
+        grantMode !== 'shellOnly' && h('div', { className: 'ssh-group' },
+          field(t('transferDirectory'), input('transferDirectory', { required: true, maxLength: 1024, spellCheck: false, 'aria-describedby': transferHelpId })),
+          muted(t('transferHelp'), { id: transferHelpId }),
+          check('includeSubdirectories', t('includeSubdirectories'), false)),
+        h(ReactFragment, { key: selected?.revision ?? 'none' }, check('grant', t('confirmGrant'))), actions(button(t(duration === 'session' ? 'reviewSessionGrant' : 'grant'), {
+          type: 'submit', variant: 'primary', ref: grantSubmit, disabled,
+        })))
+      const review = grantReview && h('section', { className: `${sessionId ? 'ssh-card' : 'ssh-inset'} ssh-stack` },
+        h('h3', { className: 'ssh-confirm-heading', tabIndex: -1, ref: reviewHeading }, t('reviewSessionGrant')),
+        h('dl', { className: 'ssh-confirm-details' },
+          h('dt', null, t('select')), h('dd', null, `${grantReview.device.label} · ${describe(grantReview.device)} · ${grantReview.device.id.slice(-8)}`),
+          h('dt', null, t('session')), h('dd', null, sessionLabel(grantReview.payload.agentId)),
+          h('dt', null, t('grantMode')), h('dd', null, t(grantReview.mode)),
+          grantReview.payload.transferDirectory && h(ReactFragment, null,
+            h('dt', null, t('transferDirectory')), h('dd', null, h('code', null, grantReview.payload.transferDirectory)),
+            h('dt', null, t('transferScope')), h('dd', null, t(grantReview.payload.includeSubdirectories ? 'includeSubdirectories' : 'directChildren'))),
+          h('dt', null, t('duration')), h('dd', null, t('sessionDuration'))),
+        muted(t('sessionGrantHelp')), muted(t('sessionGrantEnd')),
+        !reviewCurrent && h('p', { className: 'ssh-warn', role: 'status' }, t('sessionGrantChanged')),
+        actions(button(t('back'), { disabled: busy, onClick: () => {
+          returnToGrantForm.current = true
+          clearNotice()
+          setGrantReview(null)
+        } }), button(t('confirmSessionGrant'), { variant: 'primary', disabled: disabled || !reviewCurrent,
+          onClick: () => {
+            if (reviewCurrent && !disabled) void mutate({ ...grantReview.payload, confirmSession: true }, resetGrantForm)
+          },
+        })))
+      return h(ReactFragment, null, grantForm, review)
+    }
+
+    function useSidebarAuthorization(sessionId, tabSignal) {
+      const [view, setView] = useState(null)
+      const [unknown, setUnknown] = useState(false)
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState(null)
+      const [refreshing, setRefreshing] = useState(false)
+      const lifetime = useRef(null)
+      const pending = useRef(false)
+      const statusRequest = useRef(null)
+
+      async function refresh(signal = lifetime.current) {
+        if (!signal || signal.aborted || statusRequest.current) return
+        const request = new AbortController()
+        statusRequest.current = request
+        const statusSignal = AbortSignal.any([signal, request.signal])
+        try {
+          const next = await call({ action: 'authorizationStatus', agentId: sessionId }, statusSignal)
+          if (!statusSignal.aborted) { setView(next); setUnknown(false) }
+        } catch {
+          if (!statusSignal.aborted) setUnknown(true)
+        } finally {
+          if (statusRequest.current === request) statusRequest.current = null
+        }
+      }
+
+      useEffect(() => {
+        const controller = new AbortController()
+        const signal = AbortSignal.any([controller.signal, tabSignal])
+        lifetime.current = signal
+        void refresh(signal)
+        const timer = setInterval(() => { if (!pending.current) void refresh(signal) }, 2000)
+        return () => { clearInterval(timer); controller.abort(); statusRequest.current = null }
+      }, [sessionId, tabSignal])
+
+      async function retry() {
+        if (pending.current || !lifetime.current || statusRequest.current) return
+        const signal = lifetime.current
+        setRefreshing(true)
+        try { await refresh(signal) }
+        finally { if (!signal.aborted) setRefreshing(false) }
+      }
+
+      async function mutate(payload, onSuccess, onError) {
+        const signal = lifetime.current
+        if (!signal || signal.aborted || pending.current) return
+        pending.current = true
+        statusRequest.current?.abort()
+        statusRequest.current = null
+        setRefreshing(false)
+        setBusy(payload.action)
+        setNotice(null)
+        try {
+          await call(payload, signal)
+          if (!signal.aborted) {
+            setNotice({ label: successLabels[payload.action] ?? 'unlocked' })
+            onSuccess?.()
+          }
+        } catch (error) {
+          if (!signal.aborted) {
+            setNotice({ label: Object.hasOwn(labels, error.message) ? error.message : 'unavailable', error: true })
+            onError?.()
+          }
+        } finally {
+          await refresh(signal)
+          pending.current = false
+          if (!signal.aborted) setBusy(null)
+        }
+      }
+      return { view, unknown, notice, busy, refreshing, retry, mutate, clearNotice: () => setNotice(null) }
+    }
+
+    function SidebarAuthorization({ t, sessionId, title, tabSignal }) {
+      const { view, unknown, notice, busy, refreshing, retry, mutate, clearNotice } = useSidebarAuthorization(sessionId, tabSignal)
+      const heading = useRef(null)
+      const unlockInput = useRef(null)
+      const unlockButton = useRef(null)
+      const returnFocus = useRef(null)
+      const disabled = Boolean(busy || unknown || !view || view.busy)
+      const unlocked = view?.vault === 'unlocked'
+      const granted = view?.grants ?? []
+      const verified = view?.devices ?? []
+      const sessionLabel = () => `${title || t('sidebarCurrent')} · ${sessionId.slice(-8)}`
+      useEffect(() => {
+        if (disabled || !returnFocus.current) return
+        const target = returnFocus.current === 'heading' ? heading.current : unlockInput.current
+        returnFocus.current = null
+        if (!target) return
+        const active = target.getRootNode().activeElement
+        if (active === target.ownerDocument.body || active === unlockButton.current) target.focus()
+      }, [disabled])
+      return h('div', { className: 'dsw-ssh-panel dsw-ssh-sidebar' },
+        h('style', null, styles),
+        h('div', { className: 'ssh-stack ssh-sidebar-content' },
+          h('header', { className: 'ssh-group' },
+            h('h2', { className: 'ssh-confirm-heading', ref: heading, tabIndex: -1 }, t('sidebarTitle')),
+            muted(sessionLabel()), muted(t('sidebarScope'))),
+          h('div', { role: 'status', className: notice && !notice.error && !busy ? 'ssh-success' : 'ssh-muted', hidden: !busy && (!notice || notice.error) },
+            busy ? t(busy === 'unlock' ? 'sidebarUnlocking' : 'sidebarUpdating') : notice && !notice.error && t(notice.label)),
+          notice?.error && h('p', { className: 'ssh-error', role: 'alert' }, t(notice.label)),
+          unknown && h('div', { className: 'ssh-row' },
+            muted(t(view ? 'statusUnknown' : 'sidebarUnavailable'), { role: 'status' }),
+            button(t('refresh'), { 'aria-disabled': Boolean(busy || refreshing), onClick: () => void retry() })),
+          !view && !unknown && muted(t('loading'), { role: 'status' }),
+          view && !view.active && muted(t('sidebarInactive')),
+          view?.active && view.vault === 'uninitialized' && muted(t('sidebarSetup')),
+          view?.active && view.vault === 'locked' && h('form', {
+            className: 'ssh-card ssh-stack', onSubmit: submitForm((data) => {
+              if (!disabled) void mutate({ action: 'unlock', passphrase: data.get('passphrase') },
+                () => { returnFocus.current = 'heading' }, () => { returnFocus.current = 'input' })
+            }),
+          }, h('h3', null, t('locked')), muted(t('sidebarLocked')),
+          field(t('passphrase'), input('passphrase', { ref: unlockInput, type: 'password', required: true, maxLength: 1024, autoComplete: 'current-password' })),
+          actions(button(t('unlock'), { ref: unlockButton, type: 'submit', variant: 'primary', 'aria-disabled': disabled }))),
+          view?.active && unlocked && h(ReactFragment, null,
+            h('section', { className: 'ssh-stack' },
+              h('h3', null, t('sidebarActive')),
+              !granted.length && !unknown && muted(t('sidebarEmpty')),
+              granted.length > 0 && h('ul', { className: 'ssh-list' }, ...granted.map((grant) => h('li', {
+                key: grant.id, className: 'ssh-card ssh-row',
+              }, h('div', { className: 'ssh-copy ssh-group' },
+                h('strong', null, grant.deviceLabel),
+                badge(t(unknown ? 'lastKnown' : 'active'), !unknown),
+                !unknown && muted(h(ReactFragment, null,
+                  t(grant.transferDirectory ? (grant.shell ? 'shellAndTransfer' : 'transferOnly') : 'shellOnly'),
+                  ' · ', grant.duration === 'session' ? t('sessionDuration') : `${Math.ceil(grant.remainingMs / 1000)} s`)),
+                !unknown && grant.transferDirectory && muted(h(ReactFragment, null,
+                  h('code', null, grant.transferDirectory), ' · ', t(grant.includeSubdirectories ? 'includeSubdirectories' : 'directChildren')))),
+              button(t('revoke'), {
+                'aria-label': `${t('revoke')} · ${grant.deviceLabel}`,
+                'aria-disabled': Boolean(busy || unknown), onClick: () => {
+                  if (!busy && !unknown) void mutate({ action: 'revoke', id: grant.id, agentId: sessionId }, () => { returnFocus.current = 'heading' })
+                },
+              })))),
+              granted.length > 0 && !unknown && muted(t('sidebarCommand'))),
+            verified.length > 0 ? h(GrantForm, {
+              t, verified, sessions: [sessionId], sessionId, sessionLabel, disabled, busy: Boolean(busy), mutate, clearNotice,
+            }) : muted(t('sidebarNoDevices')))))
+    }
+
+    function SidebarBody({ t, sessionId, useTabInfo, useSessions }) {
+      const { tab } = useTabInfo()
+      const title = useSessions((state) => state.byId[sessionId]?.displayTitle)
+      return tab.visible && sessionId ? h(SidebarAuthorization, { key: sessionId, t, sessionId, title: title === sessionId ? undefined : title, tabSignal: tab.signal }) : null
+    }
+
     function Panel({ t, useSessions }) {
       const byId = useSessions?.((state) => state.byId)
       const sessionLabel = (id) => byId?.[id]?.displayTitle && byId[id].displayTitle !== id ? `${byId[id].displayTitle} · ${id.slice(-8)}` : id
@@ -449,12 +735,6 @@ window.__ModuleLoader__.load({
       const editorInput = useRef(null)
       const addDeviceButton = useRef(null)
       const restoreFocus = useRef(false)
-      const [grantMode, setGrantMode] = useState('shellOnly')
-      const [duration, setDuration] = useState('timed')
-      const [grantReview, setGrantReview] = useState(null)
-      const grantSubmit = useRef(null)
-      const reviewHeading = useRef(null)
-      const returnToGrantForm = useRef(false)
       const lifetime = useRef(null)
       const pending = useRef(false)
       const statusRequest = useRef(null)
@@ -508,17 +788,6 @@ window.__ModuleLoader__.load({
           if (!signal.aborted) setBusy(false)
         }
       }
-      const submitForm = (listener) => (event) => {
-        event.preventDefault()
-        const form = event.currentTarget
-        const data = new FormData(form)
-        for (const name of ['passphrase', 'keyPassphrase', 'value', 'archive']) {
-          const node = form.elements.namedItem(name)
-          if (node) node.value = ''
-        }
-        for (const node of form.querySelectorAll('input[type="checkbox"][required]')) node.checked = false
-        listener(data)
-      }
       const disabled = busy || unknown || !view || view.busy
       const unlocked = view?.vault === 'unlocked'
       const devices = view?.devices ?? []
@@ -528,25 +797,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!unlocked) {
           setEditor(null)
-          setGrantMode('shellOnly')
-          setDuration('timed')
-          setGrantReview(null)
-          returnToGrantForm.current = false
         }
       }, [unlocked])
       const canShowGrantForm = unlocked && verified.length > 0 && sessions.length > 0
-      useEffect(() => {
-        if (!canShowGrantForm) setGrantReview(null)
-      }, [canShowGrantForm])
-      useEffect(() => {
-        if (grantReview) reviewHeading.current?.focus()
-      }, [grantReview])
-      useEffect(() => {
-        if (!grantReview && !disabled && returnToGrantForm.current) {
-          returnToGrantForm.current = false
-          grantSubmit.current?.focus()
-        }
-      }, [grantReview, disabled])
       useEffect(() => { if (editor) editorInput.current?.focus() }, [editor])
       useEffect(() => {
         if (disabled || editor || !restoreFocus.current) return
@@ -609,69 +862,6 @@ window.__ModuleLoader__.load({
           onSubmit: submitForm((data) => void mutate({ action: view.cleanupPending ? 'cleanup' : 'migrate', confirm: data.has('confirmLegacy') })),
         }, h('h3', null, t('legacy')), muted(describe(view.legacy)), check('confirmLegacy', t('confirmLegacy')),
         actions(submit(t(view.cleanupPending ? 'cleanup' : 'migrate'), disabled || (!view.legacy.credentialConfigured && !view.cleanupPending), 'secondary'))))
-      function resetGrantForm() {
-        setGrantMode('shellOnly')
-        setDuration('timed')
-        setGrantReview(null)
-        returnToGrantForm.current = true
-      }
-      function prepareGrant(data) {
-        const device = verified.find(({ id }) => id === data.get('device'))
-        const agentId = data.get('agent')
-        if (disabled || !device || !sessions.includes(agentId) || !data.has('grant')) return
-        const payload = {
-          action: 'grant', deviceId: device.id, agentId, duration,
-          shell: grantMode !== 'transferOnly', transferDirectory: grantMode === 'shellOnly' ? undefined : data.get('transferDirectory'),
-          includeSubdirectories: grantMode !== 'shellOnly' && data.has('includeSubdirectories'), confirm: true,
-        }
-        if (duration === 'session') {
-          setNotice(null)
-          setGrantReview({ payload: { ...payload, deviceRevision: device.revision }, device, mode: grantMode })
-        } else {
-          void mutate({ ...payload, ttlSeconds: Number(data.get('ttl')) }, resetGrantForm)
-        }
-      }
-      const reviewCurrent = grantReview && sessions.includes(grantReview.payload.agentId) &&
-        verified.some(({ id, revision }) => id === grantReview.device.id && revision === grantReview.device.revision)
-      const grantForm = h('form', { className: 'ssh-inset ssh-stack', hidden: Boolean(grantReview), onSubmit: submitForm(prepareGrant) },
-        h('h3', null, t('newGrant')),
-        h('div', { className: 'ssh-grid' },
-          field(t('select'), selectField({ name: 'device', required: true, onChange: () => setGrantMode('shellOnly') },
-            choose('', t('select')), ...verified.map((device) => choose(device.id, `${device.label} · ${describe(device)} · ${device.id.slice(-8)}`)))),
-          field(t('session'), selectField({ name: 'agent', required: true, onChange: () => setGrantMode('shellOnly') },
-            choose('', t('choose')), ...sessions.map((id) => choose(id, sessionLabel(id))))),
-          field(t('grantMode'), selectField({ name: 'grantMode', value: grantMode, onChange: (event) => setGrantMode(event.target.value) },
-            ...['shellOnly', 'transferOnly', 'shellAndTransfer'].map((mode) => choose(mode, t(mode))))),
-          field(t('duration'), selectField({ name: 'duration', value: duration, onChange: (event) => setDuration(event.target.value) },
-            choose('timed', t('timed')), choose('session', t('sessionDuration')))),
-          duration === 'timed' && field(t('ttl'), input('ttl', { type: 'number', min: 1, max: 900, required: true, defaultValue: 300 }))),
-        grantMode !== 'shellOnly' && h('div', { className: 'ssh-group' },
-          field(t('transferDirectory'), input('transferDirectory', { required: true, maxLength: 1024, spellCheck: false, 'aria-describedby': 'ssh-broker-transfer-help' })),
-          muted(t('transferHelp'), { id: 'ssh-broker-transfer-help' }),
-          check('includeSubdirectories', t('includeSubdirectories'), false)),
-        check('grant', t('confirmGrant')), actions(button(t(duration === 'session' ? 'reviewSessionGrant' : 'grant'), {
-          type: 'submit', variant: 'primary', ref: grantSubmit, disabled,
-        })))
-      const review = grantReview && h('div', { className: 'ssh-inset ssh-stack' },
-        h('h3', { className: 'ssh-confirm-heading', tabIndex: -1, ref: reviewHeading }, t('reviewSessionGrant')),
-        h('dl', { className: 'ssh-confirm-details' },
-          h('dt', null, t('select')), h('dd', null, `${grantReview.device.label} · ${describe(grantReview.device)} · ${grantReview.device.id.slice(-8)}`),
-          h('dt', null, t('session')), h('dd', null, sessionLabel(grantReview.payload.agentId)),
-          h('dt', null, t('grantMode')), h('dd', null, t(grantReview.mode)),
-          grantReview.payload.transferDirectory && h(ReactFragment, null,
-            h('dt', null, t('transferDirectory')), h('dd', null, h('code', null, grantReview.payload.transferDirectory)),
-            h('dt', null, t('transferScope')), h('dd', null, t(grantReview.payload.includeSubdirectories ? 'includeSubdirectories' : 'directChildren'))),
-          h('dt', null, t('duration')), h('dd', null, t('sessionDuration'))),
-        muted(t('sessionGrantHelp')), muted(t('sessionGrantEnd')),
-        !reviewCurrent && h('p', { className: 'ssh-warn', role: 'status' }, t('sessionGrantChanged')),
-        actions(button(t('back'), { disabled: busy, onClick: () => {
-          returnToGrantForm.current = true
-          setGrantReview(null)
-        } }), button(t('confirmSessionGrant'), { variant: 'primary', disabled: disabled || !reviewCurrent,
-          onClick: () => {
-            if (reviewCurrent && !disabled) void mutate({ ...grantReview.payload, confirmSession: true }, resetGrantForm)
-          },
-        })))
       const accessCard = h('section', { className: 'ssh-card ssh-stack' },
         h('h2', null, t('access')), muted(t('note')), feedback('access'),
         grants.length > 0 && h('ul', { className: 'ssh-list' }, ...grants.filter((grant) => !unknown || grant.status === 'active').map((grant) => h('li', {
@@ -689,7 +879,7 @@ window.__ModuleLoader__.load({
             onClick: () => void mutate({ action: 'revoke', id: grant.id }), disabled: busy,
           })),
         !unknown && unlocked && grant.status === 'active' && grant.transferDirectory && h(DirectoryPreview, { t, grant, disabled })))),
-        unlocked && (canShowGrantForm ? h(ReactFragment, null, grantForm, review) : muted(t(verified.length ? 'noSessions' : 'noVerifiedDevices'))))
+        unlocked && (canShowGrantForm ? h(GrantForm, { t, verified, sessions, sessionLabel, disabled, busy, mutate, clearNotice: () => setNotice(null) }) : muted(t(verified.length ? 'noSessions' : 'noVerifiedDevices'))))
       const backupCard = h('details', { className: 'ssh-card' }, h('summary', null, t('backupTools')),
         h('div', { className: 'ssh-stack' },
           feedback('backup'),
@@ -781,6 +971,17 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, { en: translations(0), zh: translations(1) }))
         const t = ctx.locale.bind(ns)
+        ctx.inject(['sidebarRightTabs'], (sidebar) => {
+          sidebar.slots.inject('sidebar.right.pane.tab', () => sidebar.slots.register({ name: 'sidebar.right.pane.tab', key: sidebarId }, (props) => h(SidebarBody, { ...props, t })))
+          return sidebar.sidebarRightTabs.register({
+            id: sidebarId, kind: sidebarKind, title: () => t('sidebarTitle'),
+            guide: [{
+              id: 'authorization', title: () => t('sidebarTitle'), description: () => t('sidebarGuide'), order: 86,
+              icon: ({ size = 18 }) => h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
+                h('rect', { x: 5, y: 10, width: 14, height: 11, rx: 2 }), h('path', { d: 'M8 10V7a4 4 0 0 1 8 0v3m-4 4v3' })),
+            }],
+          })
+        })
         ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'ssh-broker', label: () => t('title'), order: 95 }, ({ useSessions }) => h(Panel, { t, useSessions })))
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({ name: 'conversation.input.dock', id: 'ssh-broker', order: 25 }, ({ sessionId, useAccess, useInput, inputActions }) => {
           const draft = useInput((input) => input.draft)
