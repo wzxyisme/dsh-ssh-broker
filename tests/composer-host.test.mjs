@@ -182,6 +182,76 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert.deepEqual(await list(first.id), { devices: [] })
     })
 
+    await t.test('已保存设备只测试 SSH 指纹和认证，不打开通道或授予权限', async () => {
+      const hostKey = utils.generateKeyPairSync('ed25519').private
+      const fingerprint = `SHA256:${createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH()).digest('base64').slice(0, -1)}`
+      const wrongPin = `SHA256:${Buffer.alloc(32).toString('base64').slice(0, -1)}`
+      const password = 'connection-test-fixture-only'
+      const clients = new Set()
+      let authenticated = 0
+      let passwordAttempts = 0
+      let sessionsOpened = 0
+      let holdAuth
+      const server = new Server({ hostKeys: [hostKey] }, (client) => {
+        clients.add(client)
+        client.on('close', () => clients.delete(client))
+        client.on('error', () => {})
+        client.on('authentication', (auth) => {
+          if (auth.method !== 'password') return auth.reject(['password'])
+          passwordAttempts++
+          if (holdAuth) { holdAuth(); return }
+          if (auth.username !== 'fixture' || auth.password !== password) return auth.reject(['password'])
+          authenticated++
+          auth.accept()
+        })
+        client.on('session', (_accept, reject) => { sessionsOpened++; reject() })
+      })
+      try {
+        const listening = once(server, 'listening')
+        server.listen(0, '127.0.0.1')
+        await listening
+        const draft = { action: 'configure', host: '127.0.0.1', port: server.address().port, username: 'fixture',
+          label: '连接测试夹具', fingerprint, credential: { kind: 'password', value: password }, confirmFingerprint: true }
+        await send(draft)
+        const saved = async () => (await state()).devices.find(({ label }) => label === draft.label)
+        const input = ({ id, revision }) => ({ action: 'testConnection', id, revision })
+        const firstDevice = await saved()
+        assert.deepEqual(await send(input(firstDevice), 403, 'http://elsewhere.invalid'), { error: 'forbidden' })
+        assert.deepEqual(await send({ ...input(firstDevice), host: '127.0.0.1' }, 409), { error: 'invalid_request' })
+        assert.deepEqual(await send(input(firstDevice)), { status: 'connection_test_passed' })
+        assert.equal(authenticated, 1)
+        assert.equal(passwordAttempts, 1)
+        assert.equal(sessionsOpened, 0)
+        assert(!(await state()).grants.some(({ deviceId }) => deviceId === firstDevice.id))
+        const update = async (changes) => {
+          const { id, revision } = await saved()
+          await send({ ...draft, id, revision, ...changes })
+          return input(await saved())
+        }
+        const mismatched = await update({ fingerprint: wrongPin })
+        assert.deepEqual(await send(input(firstDevice), 409), { error: 'stale_device' })
+        assert.deepEqual(await send(mismatched), { status: 'host_key_mismatch' })
+        assert.equal(passwordAttempts, 1)
+        const rejected = await update({ credential: { kind: 'password', value: 'wrong-fixture-password' } })
+        assert.deepEqual(await send(rejected), { status: 'authentication_failed' })
+        const waiting = await update({})
+        const reached = new EventEmitter()
+        holdAuth = () => reached.emit('auth')
+        const entered = once(reached, 'auth', { signal: AbortSignal.timeout(5000) })
+        const pending = send(waiting)
+        await entered
+        assert.deepEqual(await send(waiting, 409), { error: 'busy' })
+        await send({ action: 'lock' })
+        assert.deepEqual(await pending, { status: 'vault_locked' })
+        assert.deepEqual(await send(waiting, 409), { error: 'vault_locked' })
+        assert.equal(sessionsOpened, 0)
+        await send({ action: 'unlock', passphrase: 'local fixture passphrase' })
+      } finally {
+        for (const client of clients) client.end()
+        if (server.address()) await new Promise((resolve) => server.close(resolve))
+      }
+    })
+
     await t.test('Shell 工作目录校验与超时输出', async (t) => {
       const hostKey = utils.generateKeyPairSync('ed25519').private
       const publicKey = utils.parseKey(hostKey).getPublicSSH()

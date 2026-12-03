@@ -14,6 +14,14 @@ window.__ModuleLoader__.load({
       vaultDescription: ['SSH credentials are encrypted and stored locally in this profile.', 'SSH 凭据加密保存在当前配置的本机凭据库中。'],
       devices: ['Devices', '设备'], emptyDevices: ['Add a device to start granting access to a conversation.', '添加设备后，即可为会话授予连接权限。'],
       verifyHost: ['Verify host key', '核验主机指纹'],
+      testConnection: ['Test connection', '测试连接'],
+      testingConnection: ['Testing SSH connection…', '正在测试 SSH 连接…'],
+      connection_test_passed: ['Host key matched and SSH authentication succeeded. Shell and SFTP were not tested.', '主机指纹匹配，SSH 认证成功。未测试 Shell 或 SFTP。'],
+      authentication_failed: ['SSH authentication failed. Check the user and saved password or key.', 'SSH 认证失败，请检查用户名和保存的密码或私钥。'],
+      connection_error: ['Could not connect to the SSH server. Check the address, port, and network.', '无法连接 SSH 服务，请检查地址、端口和网络。'],
+      connection_test_timeout: ['SSH connection test timed out.', 'SSH 连接测试超时。'],
+      cancelled: ['Connection test cancelled.', '连接测试已取消。'],
+      connection_test_unavailable: ['Could not get a test result. Try testing again.', '未能取得连接测试结果，请重新测试。'],
       lastKnown: ['Last known active', '上次确认时生效'],
       edit: ['Edit', '编辑'], cancel: ['Cancel', '取消'], editDevice: ['Edit device', '编辑设备'],
       hostKey: ['Host identity', '主机身份'], hostKeyHelp: ['Run this command on the target server using a trusted console, such as your cloud console.', '请在目标服务器的可信控制台执行下面的命令，例如云厂商提供的控制台。'],
@@ -28,7 +36,7 @@ window.__ModuleLoader__.load({
       pin: ['I checked this fingerprint through a trusted channel.', '我已通过可信渠道核对该指纹。'],
       keep: ['Keep current credential', '保留现有凭据'], password: ['SSH password', 'SSH 密码'], key: ['OpenSSH private key', 'OpenSSH 私钥'], keyPassphrase: ['Private key passphrase', '私钥口令'],
       credential: ['Credential', '凭据'], save: ['Save device', '保存设备'], delete: ['Delete device', '删除设备'], checkDelete: ['Delete this device and its stored credential.', '删除此设备及其已保存的凭据。'],
-      unverified: ['Verify the restored host key before granting access.', '授权前请核验恢复设备的 Host Key。'],
+      unverified: ['Verify the restored host key before testing the connection or granting access.', '请先核验恢复设备的主机指纹，再测试连接或授予权限。'],
       migrate: ['Migrate legacy device', '迁移旧设备'], cleanup: ['Retry legacy cleanup', '重试清理旧记录'], legacy: ['Legacy device', '旧版设备'],
       confirmLegacy: ['Move the matching credential into the vault and remove the old local record.', '将匹配的凭据迁入加密库，并移除本地旧记录。'],
       session: ['Harness conversation', 'Harness 会话'], choose: ['Select conversation', '选择会话'], ttl: ['Duration (seconds)', '有效期（秒）'],
@@ -265,6 +273,37 @@ window.__ModuleLoader__.load({
         }, closeEditor)) }, check('delete', t('checkDelete')), actions(submit(t('delete'), disabled, 'danger'))))
     }
 
+    function ConnectionTest({ t, device, disabled }) {
+      const [status, setStatus] = useState(null)
+      const request = useRef(null)
+      useEffect(() => () => request.current?.abort(), [])
+
+      async function run() {
+        if (disabled || request.current) return
+        const controller = new AbortController()
+        request.current = controller
+        setStatus('testingConnection')
+        try {
+          const output = await call({ action: 'testConnection', id: device.id, revision: device.revision }, controller.signal)
+          if (!controller.signal.aborted) setStatus(output.status === 'timed_out' ? 'connection_test_timeout' :
+            Object.hasOwn(labels, output.status) ? output.status : 'connection_test_unavailable')
+        } catch (error) {
+          if (!controller.signal.aborted) setStatus(error.name === 'TimeoutError' ? 'connection_test_timeout' :
+            Object.hasOwn(labels, error.message) && error.message !== 'unavailable' ? error.message : 'connection_test_unavailable')
+        } finally {
+          request.current = null
+        }
+      }
+
+      const pending = status === 'testingConnection'
+      const passed = status === 'connection_test_passed'
+      const name = `${device.label} · ${describe(device)}`
+      return h('div', { className: 'ssh-group' },
+        actions(button(t('testConnection'), { disabled, 'aria-disabled': pending || undefined, 'aria-label': `${t('testConnection')} · ${name}`, onClick: () => void run() })),
+        h('div', { role: 'status' }, status && h('p', { className: pending ? 'ssh-muted' : passed ? 'ssh-success' : 'ssh-error' },
+          h('span', { className: 'ssh-sr-only' }, `${name}: `), t(status))))
+    }
+
     function DirectoryPreview({ t, grant, disabled }) {
       const [preview, setPreview] = useState(null)
       const request = useRef(null)
@@ -483,7 +522,8 @@ window.__ModuleLoader__.load({
           button(t(device.verified ? 'edit' : 'verifyHost'), {
             disabled, 'aria-label': `${t(device.verified ? 'edit' : 'verifyHost')} · ${device.label}`, 'aria-expanded': editor?.id === device.id,
             onClick: (event) => openEditor({ id: device.id }, event),
-          })), editor?.id === device.id && editForm(device)))),
+          })), device.verified && h(ConnectionTest, { key: device.revision, t, device, disabled: disabled || editor?.id === device.id }),
+          editor?.id === device.id && editForm(device)))),
         feedback('legacy'),
         view?.legacy && h('form', {
           className: 'ssh-card ssh-stack',

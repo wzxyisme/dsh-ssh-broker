@@ -5,7 +5,7 @@ import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { composeSshTask, commandName, toolNames } from './composer.js'
-import { authOptions, EXEC_MS, MAX_EXEC_MS, executeSsh, pinBytes, remoteCommand, result, sshError, withSftp } from './ssh.js'
+import { authOptions, EXEC_MS, MAX_EXEC_MS, executeSsh, pinBytes, remoteCommand, result, sshError, testSshConnection, withSftp } from './ssh.js'
 import { downloadFile, hashRemoteFile, listDirectory, replaceFile, TRANSFER_BYTES, TRANSFER_MS, uploadFile, validFileName, validTransferDirectory, validTransferPath } from './sftp.js'
 import { MAX_ARCHIVE, Vault, vaultError } from './vault.js'
 import { inspectWorkspaceFile, localWorkspaceRoot, readWorkspaceFile, workspaceSourcePath } from './workspace-upload.js'
@@ -127,6 +127,7 @@ export function apply(ctx, config) {
   const audit = []
   let closed = false
   let management
+  let connectionTest
   let idle
   let lockGeneration = 0
 
@@ -154,6 +155,7 @@ export function apply(ctx, config) {
 
   function lock(status = 'vault_locked') {
     ++lockGeneration
+    connectionTest?.controller.abort(status === 'unloaded' ? 'cancelled' : status)
     for (const grant of grants.values()) end(grant, status)
     clearTimeout(idle)
     return vault.lock()
@@ -373,7 +375,7 @@ export function apply(ctx, config) {
     if (!exec.agent || !grant || grant.agentId !== exec.agent.id || !enabled(grant)) return outcome('not_authorized', start)
     if (!current(grant)) return outcome(grant.status, start)
     if (grant.agent !== exec.agent) return outcome('not_authorized', start)
-    if (operations.has(grant.deviceId)) return outcome('busy', start)
+    if (operations.has(grant.deviceId) || connectionTest?.deviceId === grant.deviceId) return outcome('busy', start)
     let device
     try { device = vault.devices().find(({ id }) => id === grant.deviceId) }
     catch { return outcome('vault_locked', start) }
@@ -621,7 +623,30 @@ export function apply(ctx, config) {
     })
   }
 
-  async function manage(action, assertAllowed) {
+  async function checkSavedConnection(action, requestSignal) {
+    const { id, revision } = action
+    if (Object.keys(action).some((key) => !['action', 'id', 'revision'].includes(key)) ||
+        typeof id !== 'string' || !deviceId.test(id) || typeof revision !== 'string' || !revisionId.test(revision)) invalid('invalid_request')
+    const device = vault.devices().find((candidate) => candidate.id === id && candidate.revision === revision)
+    if (!device) invalid('stale_device')
+    if (!device.verified) invalid('invalid_device')
+    if (operations.has(id)) invalid('busy')
+    const auth = authOptions(device.credential)
+    if (!auth) invalid('invalid_credential')
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, requestSignal])
+    const timer = setTimeout(() => controller.abort('timed_out'), 8000)
+    connectionTest = { controller, deviceId: id }
+    try {
+      const status = await testSshConnection(device, auth, signal)
+      return { status: requestSignal.aborted ? 'cancelled' : status }
+    } finally {
+      clearTimeout(timer)
+      connectionTest = undefined
+    }
+  }
+
+  async function manage(action, assertAllowed, requestSignal) {
     switch (action.action) {
       case 'initialize': await vault.initialize(action.passphrase); return { initialized: true }
       case 'unlock': await vault.unlock(action.passphrase); return { unlocked: true }
@@ -633,6 +658,7 @@ export function apply(ctx, config) {
         clearTimeout(idle)
         addAudit('vault_restored')
         return { restored: true }
+      case 'testConnection': return checkSavedConnection(action, requestSignal)
       case 'configure': return configure(action)
       case 'delete': return remove(action)
       case 'migrate': return migrate(action, false, assertAllowed)
@@ -817,7 +843,7 @@ export function apply(ctx, config) {
         }
         management = Promise.resolve().then(async () => {
           assertAllowed()
-          const output = await manage(action, assertAllowed)
+          const output = await manage(action, assertAllowed, request.signal)
           if (generation === lockGeneration && await vault.status() === 'unlocked' && generation === lockGeneration) touch()
           return output
         })
