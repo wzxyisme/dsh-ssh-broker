@@ -117,6 +117,38 @@ export function sshError(code) {
   return Object.assign(Error(code), { code })
 }
 
+export function testSshConnection(device, auth, signal) {
+  const pin = pinBytes(device.fingerprint)
+  if (!pin) return Promise.resolve('invalid_pin')
+  if (signal.aborted) return Promise.resolve(signal.reason)
+  return new Promise((resolve) => {
+    const client = new Client()
+    let pinRejected = false
+    let outcome
+    const finish = (status) => {
+      outcome ??= status
+      client.destroy()
+    }
+    const abort = () => finish(signal.reason)
+    client.on('error', (error) => finish(pinRejected ? 'host_key_mismatch' :
+      error.level === 'client-authentication' ? 'authentication_failed' :
+      error.level === 'client-timeout' ? 'timed_out' : 'connection_error'))
+    client.once('close', () => {
+      signal.removeEventListener('abort', abort)
+      resolve(signal.aborted ? signal.reason : outcome ?? (pinRejected ? 'host_key_mismatch' : 'connection_error'))
+    })
+    // ready 表示用户认证已成功；不打开 Shell 或 SFTP 通道。
+    client.once('ready', () => finish('connection_test_passed'))
+    signal.addEventListener('abort', abort, { once: true })
+    try { client.connect(connectionOptions(device, auth, pin, () => { pinRejected = true })) }
+    catch {
+      signal.removeEventListener('abort', abort)
+      client.destroy()
+      resolve('connection_error')
+    }
+  })
+}
+
 export function withSftp(device, auth, signal, transfer) {
   const pin = pinBytes(device.fingerprint)
   if (!pin) return Promise.reject(sshError('invalid_pin'))

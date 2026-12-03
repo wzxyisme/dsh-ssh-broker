@@ -27,7 +27,7 @@ Replace `web` if you use a different Web profile. Restart the corresponding DSH 
 ## Quick start
 
 1. Open **Settings → SSH devices** and create or unlock the vault for this profile.
-2. Add a device. Check the SSH host public key's SHA-256 fingerprint from a trusted remote console before saving. Prefer a dedicated, low-privilege SSH account.
+2. Add a device. Check the SSH host public key's SHA-256 fingerprint from a trusted remote console before saving. Prefer a dedicated, low-privilege SSH account. After saving, select **Test connection** on the device card to verify the host key and SSH authentication without running a remote command.
 3. Grant the current conversation only what it needs: Shell, file transfer, or both. File transfer is opt-in and requires a remote directory. Enable subdirectory access only when needed.
 4. Choose `/ssh-broker` from the composer's **+** menu, or type it directly. For a read-only check: `/ssh-broker Run pwd on the authorized device`. Revoke the grant in Settings when you are done.
 
