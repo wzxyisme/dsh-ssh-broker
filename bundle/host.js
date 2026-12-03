@@ -213,15 +213,24 @@ export function apply(ctx, config) {
     }
   }
 
-  async function configure(action) {
+  function resolveDeviceEdit(action) {
     const devices = vault.devices()
     const previous = action.id === undefined ? undefined : devices.find(({ id }) => id === action.id)
     if (action.id !== undefined && (!previous || previous.revision !== action.revision)) invalid('stale_device')
+    return { devices, previous }
+  }
+
+  function editCredential(action, previous, bindingChanged) {
+    if (previous && legacyDevice()?.id === previous.id && (bindingChanged || action.credential !== undefined)) invalid('cleanup_failed')
+    return action.credential === undefined && !bindingChanged ? previous.credential : cleanCredential(action.credential)
+  }
+
+  async function configure(action) {
+    const { devices, previous } = resolveDeviceEdit(action)
     if (!previous && devices.length >= MAX_DEVICES) invalid('device_limit')
     if (!validEndpoint(action) || !labelValid(action.label) || action.confirmFingerprint !== true) invalid('invalid_device')
     const bindingChanged = !sameEndpoint(action, previous)
-    if (previous && legacyDevice()?.id === previous.id && (bindingChanged || action.credential !== undefined)) invalid('cleanup_failed')
-    const credential = action.credential === undefined && !bindingChanged ? previous.credential : cleanCredential(action.credential)
+    const credential = editCredential(action, previous, bindingChanged)
     const rotate = bindingChanged || action.credential !== undefined || !previous?.verified
     const next = {
       id: previous?.id ?? `device-${randomUUID()}`, ...endpoint(action), label: action.label,
@@ -623,15 +632,9 @@ export function apply(ctx, config) {
     })
   }
 
-  async function checkSavedConnection(action, requestSignal) {
-    const { id, revision } = action
-    if (Object.keys(action).some((key) => !['action', 'id', 'revision'].includes(key)) ||
-        typeof id !== 'string' || !deviceId.test(id) || typeof revision !== 'string' || !revisionId.test(revision)) invalid('invalid_request')
-    const device = vault.devices().find((candidate) => candidate.id === id && candidate.revision === revision)
-    if (!device) invalid('stale_device')
-    if (!device.verified) invalid('invalid_device')
-    if (operations.has(id)) invalid('busy')
-    const auth = authOptions(device.credential)
+  async function runConnectionTest(device, credential, requestSignal, id) {
+    if (id !== undefined && operations.has(id)) invalid('busy')
+    const auth = authOptions(credential)
     if (!auth) invalid('invalid_credential')
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, requestSignal])
@@ -644,6 +647,27 @@ export function apply(ctx, config) {
       clearTimeout(timer)
       connectionTest = undefined
     }
+  }
+
+  function checkSavedConnection(action, requestSignal) {
+    const { id, revision } = action
+    if (Object.keys(action).some((key) => !['action', 'id', 'revision'].includes(key)) ||
+        typeof id !== 'string' || !deviceId.test(id) || typeof revision !== 'string' || !revisionId.test(revision)) invalid('invalid_request')
+    const { previous: device } = resolveDeviceEdit(action)
+    if (!device.verified) invalid('invalid_device')
+    return runConnectionTest(device, device.credential, requestSignal, id)
+  }
+
+  function checkDraftConnection(action, requestSignal) {
+    const { id, revision, credential } = action
+    if (Object.keys(action).some((key) => !['action', 'id', 'revision', 'host', 'port', 'username', 'fingerprint', 'confirmFingerprint', 'credential'].includes(key)) ||
+        (id === undefined ? revision !== undefined : typeof id !== 'string' || !deviceId.test(id) || typeof revision !== 'string' || !revisionId.test(revision))) invalid('invalid_request')
+    if (credential !== undefined && (!credential || typeof credential !== 'object' || Array.isArray(credential) ||
+        Object.keys(credential).some((key) => !['kind', 'value', ...(credential.kind === 'key' ? ['passphrase'] : [])].includes(key)))) invalid('invalid_credential')
+    const { previous } = resolveDeviceEdit(action)
+    if (!validEndpoint(action) || action.confirmFingerprint !== true) invalid('invalid_device')
+    const authCredential = editCredential(action, previous, !sameEndpoint(action, previous))
+    return runConnectionTest(endpoint(action), authCredential, requestSignal, id)
   }
 
   async function manage(action, assertAllowed, requestSignal) {
@@ -659,6 +683,7 @@ export function apply(ctx, config) {
         addAudit('vault_restored')
         return { restored: true }
       case 'testConnection': return checkSavedConnection(action, requestSignal)
+      case 'testDraftConnection': return checkDraftConnection(action, requestSignal)
       case 'configure': return configure(action)
       case 'delete': return remove(action)
       case 'migrate': return migrate(action, false, assertAllowed)

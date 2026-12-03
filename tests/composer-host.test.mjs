@@ -54,10 +54,10 @@ test('SSH composer confines task admission to the live receiving session and sel
     inject: (deps, fn) => { assert.deepEqual(deps, ['commands']); fn({ commands: { register: (definition) => { command = definition } } }) },
     effect: (fn) => { dispose = fn() }, on: (name, fn) => events.set(name, fn),
   }
-  const send = async (body, status = 200, origin = 'http://localhost') => {
+  const send = async (body, status = 200, origin = 'http://localhost', signal) => {
     const response = await route.fetch(new Request('http://localhost/api/dsh-ssh-broker', {
       method: 'POST', headers: { origin, host: 'localhost', 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body), signal,
     }))
     const data = await response.json()
     assert.equal(response.status, status, JSON.stringify(data))
@@ -182,8 +182,10 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert.deepEqual(await list(first.id), { devices: [] })
     })
 
-    await t.test('已保存设备只测试 SSH 指纹和认证，不打开通道或授予权限', async () => {
+    await t.test('表单与设备卡只测试 SSH 指纹和认证，不写入凭据库、打开通道或授予权限', async () => {
       const hostKey = utils.generateKeyPairSync('ed25519').private
+      const userKey = utils.generateKeyPairSync('ed25519').private
+      const userPublic = utils.parseKey(userKey)
       const fingerprint = `SHA256:${createHash('sha256').update(utils.parseKey(hostKey).getPublicSSH()).digest('base64').slice(0, -1)}`
       const wrongPin = `SHA256:${Buffer.alloc(32).toString('base64').slice(0, -1)}`
       const password = 'connection-test-fixture-only'
@@ -197,7 +199,12 @@ test('SSH composer confines task admission to the live receiving session and sel
         client.on('close', () => clients.delete(client))
         client.on('error', () => {})
         client.on('authentication', (auth) => {
-          if (auth.method !== 'password') return auth.reject(['password'])
+          if (auth.method === 'publickey') {
+            if (auth.username !== 'fixture' || !auth.key.data.equals(userPublic.getPublicSSH()) ||
+                (auth.signature && userPublic.verify(auth.blob, auth.signature, auth.hashAlgo) !== true)) return auth.reject(['publickey'])
+            return auth.accept()
+          }
+          if (auth.method !== 'password') return auth.reject(['password', 'publickey'])
           passwordAttempts++
           if (holdAuth) { holdAuth(); return }
           if (auth.username !== 'fixture' || auth.password !== password) return auth.reject(['password'])
@@ -212,15 +219,48 @@ test('SSH composer confines task admission to the live receiving session and sel
         await listening
         const draft = { action: 'configure', host: '127.0.0.1', port: server.address().port, username: 'fixture',
           label: '连接测试夹具', fingerprint, credential: { kind: 'password', value: password }, confirmFingerprint: true }
+        const trial = { action: 'testDraftConnection', host: draft.host, port: draft.port, username: draft.username,
+          fingerprint, credential: draft.credential, confirmFingerprint: true }
+        const vaultPath = join(directory, 'ssh-broker-vaults', `${createHash('sha256').update('fixture').digest('hex')}.json`)
+        const before = await state()
+        const encrypted = await readFile(vaultPath)
+        assert.deepEqual(await send(trial, 403, 'http://elsewhere.invalid'), { error: 'forbidden' })
+        assert.deepEqual(await send({ ...trial, label: draft.label }, 409), { error: 'invalid_request' })
+        assert.deepEqual(await send({ ...trial, confirmFingerprint: false }, 409), { error: 'invalid_device' })
+        assert.deepEqual(await send({ ...trial, fingerprint: 'not-a-pin' }, 409), { error: 'invalid_device' })
+        assert.deepEqual(await send({ ...trial, credential: { ...draft.credential, host: 'localhost' } }, 409), { error: 'invalid_credential' })
+        assert.deepEqual(await send({ ...trial, credential: undefined }, 409), { error: 'invalid_credential' })
+        assert.equal(passwordAttempts, 0)
+        assert.deepEqual(await send({ ...trial, fingerprint: wrongPin }), { status: 'host_key_mismatch' })
+        assert.equal(passwordAttempts, 0)
+        assert.deepEqual(await send({ ...trial, credential: { kind: 'password', value: 'wrong-fixture-password' } }), { status: 'authentication_failed' })
+        assert.deepEqual(await send(trial), { status: 'connection_test_passed' })
+        assert.deepEqual(await send({ ...trial, credential: { kind: 'key', value: userKey, passphrase: '' } }), { status: 'connection_test_passed' })
+        assert.equal(authenticated, 1)
+        assert.equal(passwordAttempts, 2)
+        assert.equal(sessionsOpened, 0)
+        const after = await state()
+        for (const key of ['devices', 'grants', 'audit']) assert.deepEqual(after[key], before[key])
+        assert.deepEqual(await readFile(vaultPath), encrypted)
+
         await send(draft)
         const saved = async () => (await state()).devices.find(({ label }) => label === draft.label)
         const input = ({ id, revision }) => ({ action: 'testConnection', id, revision })
         const firstDevice = await saved()
+        const editTrial = { ...trial, id: firstDevice.id, revision: firstDevice.revision, credential: undefined }
+        const savedBytes = await readFile(vaultPath)
+        assert.deepEqual(await send({ ...editTrial, host: 'localhost' }, 409), { error: 'invalid_credential' })
+        assert.deepEqual(await send({ ...editTrial, fingerprint: wrongPin }, 409), { error: 'invalid_credential' })
+        assert.equal(passwordAttempts, 2)
+        assert.deepEqual(await send(editTrial), { status: 'connection_test_passed' })
+        assert.deepEqual(await send({ ...editTrial, credential: { kind: 'password', value: 'wrong-fixture-password' } }), { status: 'authentication_failed' })
+        assert.deepEqual(await readFile(vaultPath), savedBytes)
+        assert.deepEqual(await saved(), firstDevice)
         assert.deepEqual(await send(input(firstDevice), 403, 'http://elsewhere.invalid'), { error: 'forbidden' })
         assert.deepEqual(await send({ ...input(firstDevice), host: '127.0.0.1' }, 409), { error: 'invalid_request' })
         assert.deepEqual(await send(input(firstDevice)), { status: 'connection_test_passed' })
-        assert.equal(authenticated, 1)
-        assert.equal(passwordAttempts, 1)
+        assert.equal(authenticated, 3)
+        assert.equal(passwordAttempts, 5)
         assert.equal(sessionsOpened, 0)
         assert(!(await state()).grants.some(({ deviceId }) => deviceId === firstDevice.id))
         const update = async (changes) => {
@@ -230,13 +270,22 @@ test('SSH composer confines task admission to the live receiving session and sel
         }
         const mismatched = await update({ fingerprint: wrongPin })
         assert.deepEqual(await send(input(firstDevice), 409), { error: 'stale_device' })
+        assert.deepEqual(await send(editTrial, 409), { error: 'stale_device' })
         assert.deepEqual(await send(mismatched), { status: 'host_key_mismatch' })
-        assert.equal(passwordAttempts, 1)
+        assert.equal(passwordAttempts, 5)
         const rejected = await update({ credential: { kind: 'password', value: 'wrong-fixture-password' } })
         assert.deepEqual(await send(rejected), { status: 'authentication_failed' })
         const waiting = await update({})
         const reached = new EventEmitter()
         holdAuth = () => reached.emit('auth')
+        const controller = new AbortController()
+        const draftEntered = once(reached, 'auth', { signal: AbortSignal.timeout(5000) })
+        const draftPending = send(trial, 200, 'http://localhost', controller.signal)
+        await draftEntered
+        assert.deepEqual(await send(waiting, 409), { error: 'busy' })
+        controller.abort()
+        assert.deepEqual(await draftPending, { status: 'cancelled' })
+
         const entered = once(reached, 'auth', { signal: AbortSignal.timeout(5000) })
         const pending = send(waiting)
         await entered
