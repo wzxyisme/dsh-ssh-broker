@@ -17,16 +17,20 @@ window.__ModuleLoader__.load({
       testConnection: ['Test connection', '测试连接'],
       testingConnection: ['Testing SSH connection…', '正在测试 SSH 连接…'],
       connection_test_passed: ['Host key matched and SSH authentication succeeded. Shell and SFTP were not tested.', '主机指纹匹配，SSH 认证成功。未测试 Shell 或 SFTP。'],
-      authentication_failed: ['SSH authentication failed. Check the user and saved password or key.', 'SSH 认证失败，请检查用户名和保存的密码或私钥。'],
+      authentication_failed: ['SSH authentication failed. Check the user and password or key.', 'SSH 认证失败，请检查用户名和密码或私钥。'],
+      draft_host_key_mismatch: ['The SSH host key does not match the fingerprint you entered. Check it through a trusted channel.', 'SSH 主机密钥与填写的指纹不匹配，请通过可信渠道重新核对。'],
       connection_error: ['Could not connect to the SSH server. Check the address, port, and network.', '无法连接 SSH 服务，请检查地址、端口和网络。'],
       connection_test_timeout: ['SSH connection test timed out.', 'SSH 连接测试超时。'],
       cancelled: ['Connection test cancelled.', '连接测试已取消。'],
       connection_test_unavailable: ['Could not get a test result. Try testing again.', '未能取得连接测试结果，请重新测试。'],
       lastKnown: ['Last known active', '上次确认时生效'],
       edit: ['Edit', '编辑'], cancel: ['Cancel', '取消'], editDevice: ['Edit device', '编辑设备'],
-      hostKey: ['Host identity', '主机身份'], hostKeyHelp: ['Run this command on the target server using a trusted console, such as your cloud console.', '请在目标服务器的可信控制台执行下面的命令，例如云厂商提供的控制台。'],
+      hostKey: ['Host identity', '主机身份'],
+      hostKeyNote: ['Check the fingerprint through a trusted channel.', '请通过可信渠道核对指纹。'],
+      hostKeyDisclosure: ['How do I get the fingerprint?', '如何获取指纹？'],
+      hostKeyHelp: ['OpenSSH example: run this command on the target server using a trusted console, such as your cloud console.', 'OpenSSH 示例：请在目标服务器的可信控制台（例如云厂商控制台）执行此命令。'],
       hostKeyPaste: ['Paste the part starting with SHA256:. If the SSH server uses another host key, use its .pub file in the command.', '把输出中以 SHA256: 开头的那一段填到上方。如果 SSH 服务使用另一把主机密钥，请将命令中的路径换成对应的公钥文件。'],
-      copyCommand: ['Copy command', '复制命令'], copiedCommand: ['Command copied', '命令已复制'],
+      copyCommand: ['Copy', '复制'], copyCommandLabel: ['Copy fingerprint command', '复制指纹命令'], copiedCommand: ['Command copied', '命令已复制'],
       copyCommandFailed: ['Clipboard unavailable. Select the command and copy it manually.', '无法写入剪贴板，请选中命令手动复制。'],
       backupTools: ['Backup and restore', '备份与恢复'], restoreUnavailable: ['Restoring a backup requires an empty, unlocked vault.', '恢复备份需要一个已解锁的空凭据库。'],
       newGrant: ['Grant access to a conversation', '为会话授权'], noVerifiedDevices: ['Add a device and verify its host key to grant access.', '请先添加设备并核验主机指纹。'],
@@ -132,6 +136,13 @@ window.__ModuleLoader__.load({
       }
       .dsw-ssh-panel textarea.ssh-control { resize: vertical; }
       .dsw-ssh-panel .ssh-mono { font-family: ui-monospace, monospace; }
+      .dsw-ssh-panel .ssh-card-heading .ssh-copy { flex: 1 1 12rem; }
+      .dsw-ssh-panel .ssh-card-heading .ssh-actions { margin-inline-start: auto; }
+      .dsw-ssh-panel .ssh-test-status > p { margin-top: 8px; overflow-wrap: anywhere; }
+      .dsw-ssh-panel .ssh-key-help > summary { font-weight: 400; }
+      .dsw-ssh-panel .ssh-key-help[open] > summary { margin-bottom: 8px; }
+      .dsw-ssh-panel .ssh-key-help .ssh-row { justify-content: flex-start; }
+      .dsw-ssh-panel .ssh-key-help .ssh-action { min-height: 28px; padding: 3px 8px; font-size: 12px; }
       .dsw-ssh-panel .ssh-command {
         display: block; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px;
         background: var(--dsw-alias-bg-base); overflow-wrap: anywhere; user-select: text;
@@ -145,10 +156,10 @@ window.__ModuleLoader__.load({
         border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: transparent;
         font: inherit; font-size: 13px; color: var(--dsw-alias-label-primary); cursor: pointer; text-align: center;
       }
-      .dsw-ssh-panel .ssh-action:hover:enabled { background: var(--dsw-alias-bg-layer-2); }
+      .dsw-ssh-panel .ssh-action:hover:enabled:where(:not([aria-disabled="true"])) { background: var(--dsw-alias-bg-layer-2); }
       .dsw-ssh-panel .ssh-primary { background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); }
       .dsw-ssh-panel .ssh-primary:hover:enabled { background: var(--dsw-alias-label-secondary); }
-      .dsw-ssh-panel :disabled { opacity: .55; cursor: not-allowed; }
+      .dsw-ssh-panel :is(:disabled, .ssh-action[aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
       .dsw-ssh-panel :is(.ssh-action, .ssh-control, summary, input[type=checkbox]):focus-visible {
         outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px;
       }
@@ -220,10 +231,39 @@ window.__ModuleLoader__.load({
     }
 
     const hostKeyCommand = 'ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub'
+    const pinFields = ['host', 'port', 'fingerprint']
+    const connectionFields = [...pinFields, 'username', 'pin', 'value', 'keyPassphrase']
 
-    function DeviceEditor({ t, editing, disabled, submitForm, mutate, closeEditor, focusOnOpen, result }) {
+    function editorConnection(data, kind, editing) {
+      return {
+        id: editing?.id, revision: editing?.revision, host: data.get('host').trim(),
+        port: Number(data.get('port')), username: data.get('username').trim(), fingerprint: data.get('fingerprint').trim(),
+        confirmFingerprint: data.has('pin'),
+        credential: kind === 'keep' ? undefined : { kind, value: data.get('value'), passphrase: kind === 'key' ? data.get('keyPassphrase') : undefined },
+      }
+    }
+
+    function DeviceEditor({ t, editing, disabled, mutating, submitForm, mutate, closeEditor, clearEditorError, focusOnOpen, result }) {
       const [kind, setKind] = useState(editing ? 'keep' : 'password')
       const [copyStatus, setCopyStatus] = useState(null)
+      const test = useConnectionTest({ draft: true })
+
+      function edited(event) {
+        const { name, form } = event.target
+        if (pinFields.includes(name)) form.elements.namedItem('pin').checked = false
+        if (connectionFields.includes(name)) test.clear()
+        if (name) clearEditorError()
+      }
+
+      function testDraft(form) {
+        if (disabled || test.pending) return
+        clearEditorError()
+        // 设备名称只用于保存，不参与 SSH 连接。
+        for (const field of form.elements) {
+          if (connectionFields.includes(field.name) && !field.reportValidity()) return
+        }
+        void test.run({ action: 'testDraftConnection', ...editorConnection(new FormData(form), kind, editing) })
+      }
       async function copyCommand() {
         try {
           await navigator.clipboard.writeText(hostKeyCommand)
@@ -235,12 +275,13 @@ window.__ModuleLoader__.load({
       const { id, revision } = editing ?? {}
       return h('div', { className: 'ssh-stack ssh-inset' },
         h('h3', null, t(editing ? 'editDevice' : 'add')), result,
-        h('form', { className: 'ssh-stack', onSubmit: submitForm((data) => void mutate({
-          action: 'configure', id, revision, label: data.get('label').trim(), host: data.get('host').trim(),
-          port: Number(data.get('port')), username: data.get('username').trim(), fingerprint: data.get('fingerprint').trim(),
-          confirmFingerprint: data.has('pin'),
-          credential: kind === 'keep' ? undefined : { kind, value: data.get('value'), passphrase: kind === 'key' ? data.get('keyPassphrase') : undefined },
-        }, closeEditor)) },
+        h('form', { className: 'ssh-stack', onChange: edited, onSubmit: (event) => {
+          if (disabled || test.pending) { event.preventDefault(); return }
+          submitForm((data) => {
+            test.clear()
+            void mutate({ action: 'configure', label: data.get('label').trim(), ...editorConnection(data, kind, editing) }, closeEditor)
+          })(event)
+        } },
         field(t('name'), input('label', { required: true, maxLength: 64, defaultValue: editing?.label, ref: editing?.verified !== false ? focusOnOpen : undefined })),
         h('div', { className: 'ssh-grid ssh-endpoint' },
           field(t('host'), input('host', { required: true, maxLength: 253, defaultValue: editing?.host })),
@@ -250,58 +291,97 @@ window.__ModuleLoader__.load({
           h('h3', null, t('hostKey')),
           field(t('fingerprint'), input('fingerprint', {
             className: 'ssh-control ssh-mono', required: true, maxLength: 50, defaultValue: editing?.fingerprint,
-            ref: editing?.verified === false ? focusOnOpen : undefined, placeholder: 'SHA256:…', spellCheck: false, 'aria-describedby': 'ssh-broker-host-key-help ssh-broker-host-key-paste',
+            ref: editing?.verified === false ? focusOnOpen : undefined, placeholder: 'SHA256:…', spellCheck: false, 'aria-describedby': 'ssh-broker-host-key-note',
           })),
-          muted(t('hostKeyHelp'), { id: 'ssh-broker-host-key-help' }),
-          h('div', { className: 'ssh-row' },
-            h('code', { className: 'ssh-mono ssh-command' }, hostKeyCommand),
-            button(t('copyCommand'), { onClick: () => void copyCommand() })),
-          copyStatus && muted(t(copyStatus), { role: 'status' }),
-          muted(t('hostKeyPaste'), { id: 'ssh-broker-host-key-paste' }),
+          muted(t('hostKeyNote'), { id: 'ssh-broker-host-key-note' }),
+          h('details', { className: 'ssh-key-help' },
+            h('summary', { className: 'ssh-muted' }, t('hostKeyDisclosure')),
+            h('div', { className: 'ssh-group' },
+              muted(t('hostKeyHelp')),
+              h('div', { className: 'ssh-row' },
+                h('code', { className: 'ssh-mono ssh-command' }, hostKeyCommand),
+                button(t('copyCommand'), { 'aria-label': t('copyCommandLabel'), onClick: () => void copyCommand() })),
+              h('div', { role: 'status' }, copyStatus && muted(t(copyStatus))),
+              muted(t('hostKeyPaste')))),
           check('pin', t('pin'))),
         h('div', { className: 'ssh-group ssh-divider' },
-          field(t('credential'), selectField({ value: kind, onChange: (event) => setKind(event.target.value) },
+          field(t('credential'), selectField({ name: 'credentialKind', value: kind, onChange: (event) => { setKind(event.target.value); test.clear() } },
             editing && choose('keep', t('keep')), choose('password', t('password')), choose('key', t('key')))),
           kind === 'password' && field(t('password'), secret('value', 4096)),
           kind === 'key' && field(t('key'), h('textarea', {
             className: 'ssh-control ssh-mono', name: 'value', required: true, maxLength: 32768, rows: 4, spellCheck: false, autoComplete: 'off',
           })),
           kind === 'key' && field(t('keyPassphrase'), secret('keyPassphrase', 4096, false))),
-        actions(button(t('cancel'), { onClick: closeEditor, disabled }), submit(t('save'), disabled))),
+        h('div', null, actions(button(t('cancel'), { onClick: () => { test.clear(); closeEditor() }, disabled: mutating }),
+          button(t('testConnection'), {
+            'aria-disabled': disabled || test.pending || undefined,
+            onClick: (event) => testDraft(event.currentTarget.form),
+          }), submit(t('save'), disabled || test.pending)),
+        h(TestStatus, { t, status: test.status }))),
         editing && h('form', { className: 'ssh-stack ssh-divider', onSubmit: submitForm((data) => void mutate({
           action: 'delete', id, revision, confirm: data.has('delete'),
         }, closeEditor)) }, check('delete', t('checkDelete')), actions(submit(t('delete'), disabled, 'danger'))))
     }
 
-    function ConnectionTest({ t, device, disabled }) {
-      const [status, setStatus] = useState(null)
+    function useConnectionTest({ draft = false, revision } = {}) {
+      const [result, setResult] = useState(null)
       const request = useRef(null)
-      useEffect(() => () => request.current?.abort(), [])
+      const status = result?.revision === revision ? result?.status : null
+      const setStatus = (status) => setResult(status === null ? null : { revision, status })
+      useEffect(() => () => { request.current?.abort(); request.current = null }, [revision])
 
-      async function run() {
-        if (disabled || request.current) return
+      function clear() {
+        request.current?.abort()
+        request.current = null
+        setStatus(null)
+      }
+
+      async function run(payload) {
+        if (request.current) return
         const controller = new AbortController()
         request.current = controller
         setStatus('testingConnection')
         try {
-          const output = await call({ action: 'testConnection', id: device.id, revision: device.revision }, controller.signal)
-          if (!controller.signal.aborted) setStatus(output.status === 'timed_out' ? 'connection_test_timeout' :
-            Object.hasOwn(labels, output.status) ? output.status : 'connection_test_unavailable')
+          const { status } = await call(payload, controller.signal)
+          if (!controller.signal.aborted) setStatus(status === 'timed_out' ? 'connection_test_timeout' :
+            draft && status === 'host_key_mismatch' ? 'draft_host_key_mismatch' :
+              Object.hasOwn(labels, status) ? status : 'connection_test_unavailable')
         } catch (error) {
           if (!controller.signal.aborted) setStatus(error.name === 'TimeoutError' ? 'connection_test_timeout' :
             Object.hasOwn(labels, error.message) && error.message !== 'unavailable' ? error.message : 'connection_test_unavailable')
         } finally {
-          request.current = null
+          if (request.current === controller) request.current = null
         }
       }
 
-      const pending = status === 'testingConnection'
-      const passed = status === 'connection_test_passed'
+      return { status, pending: status === 'testingConnection', run, clear }
+    }
+
+    function TestStatus({ t, status, name }) {
+      const variant = status === 'testingConnection' ? 'ssh-muted' : status === 'connection_test_passed' ? 'ssh-success' : 'ssh-error'
+      return h('div', { className: 'ssh-test-status', role: 'status' }, status && h('p', { className: variant },
+        name && h('span', { className: 'ssh-sr-only' }, `${name}: `), t(status)))
+    }
+
+    function DeviceCard({ t, device, disabled, editing, openEditor, editor }) {
+      const test = useConnectionTest({ revision: device.revision })
       const name = `${device.label} · ${describe(device)}`
-      return h('div', { className: 'ssh-group' },
-        actions(button(t('testConnection'), { disabled, 'aria-disabled': pending || undefined, 'aria-label': `${t('testConnection')} · ${name}`, onClick: () => void run() })),
-        h('div', { role: 'status' }, status && h('p', { className: pending ? 'ssh-muted' : passed ? 'ssh-success' : 'ssh-error' },
-          h('span', { className: 'ssh-sr-only' }, `${name}: `), t(status))))
+      const testDisabled = disabled || editing || test.pending
+      const editLabel = t(device.verified ? 'edit' : 'verifyHost')
+      return h('li', { className: 'ssh-card ssh-stack' },
+        h('div', null,
+          h('div', { className: 'ssh-row ssh-card-heading' },
+            h('div', { className: 'ssh-copy' }, h('h3', null, device.label), muted(describe(device)),
+              !device.verified && h('p', { className: 'ssh-warn' }, t('unverified'))),
+            actions(device.verified && button(t('testConnection'), {
+              'aria-disabled': testDisabled || undefined, 'aria-label': `${t('testConnection')} · ${name}`,
+              onClick: () => { if (!testDisabled) void test.run({ action: 'testConnection', id: device.id, revision: device.revision }) },
+            }), button(editLabel, {
+              disabled: disabled || test.pending, 'aria-label': `${editLabel} · ${device.label}`, 'aria-expanded': editing,
+              onClick: (event) => { test.clear(); openEditor({ id: device.id }, event) },
+            }))),
+          h(TestStatus, { t, status: test.status, name })),
+        editor)
     }
 
     function DirectoryPreview({ t, grant, disabled }) {
@@ -469,12 +549,13 @@ window.__ModuleLoader__.load({
       }, [grantReview, disabled])
       useEffect(() => { if (editor) editorInput.current?.focus() }, [editor])
       useEffect(() => {
-        if (busy || editor || !restoreFocus.current) return
-        restoreFocus.current = false
+        if (disabled || editor || !restoreFocus.current) return
         const trigger = editorTrigger.current
         const target = trigger?.isConnected && !trigger.disabled ? trigger : addDeviceButton.current
-        target?.focus()
-      }, [busy, editor])
+        if (!target || target.disabled) return
+        target.focus()
+        if (target.getRootNode().activeElement === target) restoreFocus.current = false
+      }, [disabled, editor])
       function openEditor(next, event) {
         editorTrigger.current = event.currentTarget
         if (notice?.area === 'editor' || notice?.area === 'devices') setNotice(null)
@@ -485,6 +566,9 @@ window.__ModuleLoader__.load({
         setNotice((current) => current?.area === 'editor' ? null : current)
         restoreFocus.current = true
       }
+      function clearEditorError() {
+        setNotice((current) => current?.area === 'editor' && current.error ? null : current)
+      }
       const feedback = (area) => notice?.area === area && h('p', {
         className: notice.error ? 'ssh-error' : 'ssh-success', role: notice.error ? 'alert' : 'status',
       }, t(notice.label))
@@ -494,7 +578,8 @@ window.__ModuleLoader__.load({
       }, field(t(passLabel), secret('passphrase')), actions(submit(t(action), disabled)))
       const actionLabel = (status) => Object.hasOwn(labels, status) ? t(status) : status
       const editForm = (editing) => h(DeviceEditor, {
-        key: editing?.revision ?? 'new', t, editing, disabled, submitForm, mutate, closeEditor, focusOnOpen: editorInput, result: feedback('editor'),
+        key: editing?.revision ?? 'new', t, editing, disabled, mutating: busy, submitForm, mutate, closeEditor, clearEditorError,
+        focusOnOpen: editorInput, result: feedback('editor'),
       })
       const vaultCard = h('section', { className: 'ssh-card ssh-stack' },
         h('div', { className: 'ssh-head' },
@@ -514,16 +599,10 @@ window.__ModuleLoader__.load({
         feedback('devices'),
         !devices.length && !editor && muted(t('emptyDevices'), { className: 'ssh-muted ssh-card' }),
         editor?.id === '' && h('div', { className: 'ssh-card' }, editForm()),
-        devices.length > 0 && h('ul', { className: 'ssh-list' }, ...devices.map((device) => h('li', {
-          key: device.id, className: 'ssh-card ssh-stack',
-        }, h('div', { className: 'ssh-row' },
-          h('div', { className: 'ssh-copy' }, h('h3', null, device.label), muted(describe(device)),
-            !device.verified && h('p', { className: 'ssh-warn' }, t('unverified'))),
-          button(t(device.verified ? 'edit' : 'verifyHost'), {
-            disabled, 'aria-label': `${t(device.verified ? 'edit' : 'verifyHost')} · ${device.label}`, 'aria-expanded': editor?.id === device.id,
-            onClick: (event) => openEditor({ id: device.id }, event),
-          })), device.verified && h(ConnectionTest, { key: device.revision, t, device, disabled: disabled || editor?.id === device.id }),
-          editor?.id === device.id && editForm(device)))),
+        devices.length > 0 && h('ul', { className: 'ssh-list' }, ...devices.map((device) => h(DeviceCard, {
+          key: device.id, t, device, disabled, openEditor, editing: editor?.id === device.id,
+          editor: editor?.id === device.id && editForm(device),
+        }))),
         feedback('legacy'),
         view?.legacy && h('form', {
           className: 'ssh-card ssh-stack',
