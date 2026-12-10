@@ -9,6 +9,22 @@ const derive = promisify(scrypt)
 const kdf = { N: 131072, r: 8, p: 1, maxmem: 160 * 1024 * 1024 }
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const noFollow = constants.O_NOFOLLOW ?? 0
+const ownerToken = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+function ownerRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    value.version === 1 && Number.isInteger(value.pid) && value.pid > 0 &&
+    Number.isSafeInteger(value.startedAt) && ownerToken.test(value.token)
+}
+
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true }
+  catch (error) {
+    if (error.code === 'ESRCH') return false
+    if (error.code === 'EPERM') return true
+    return undefined
+  }
+}
 
 export function vaultError(code) {
   return Object.assign(new Error(code), { code })
@@ -94,6 +110,7 @@ export class Vault {
     this.path = path
     this.directory = dirname(path)
     this.leasePath = `${path}.lock`
+    this.recoveryPath = `${this.leasePath}.recovery`
     this.validateDevices = validateDevices
   }
 
@@ -141,10 +158,84 @@ export class Vault {
     catch (error) { if (error.code === 'ENOENT') return 'uninitialized'; throw vaultError('vault_io') }
   }
 
+  async lockInfo() {
+    try {
+      const file = await open(this.leasePath, constants.O_RDONLY | noFollow | constants.O_NONBLOCK)
+      try {
+        const info = await file.stat()
+        if (!privateEntry(info, false) || info.size > 1024) return { state: 'unknown' }
+        const text = await file.readFile('utf8')
+        let owner
+        try { owner = JSON.parse(text) } catch { return { state: 'unknown' } }
+        if (!ownerRecord(owner)) return { state: 'unknown' }
+        const alive = processAlive(owner.pid)
+        return {
+          state: alive === false ? 'stale' : alive === true ? 'active' : 'unknown',
+          pid: owner.pid,
+          startedAt: owner.startedAt,
+        }
+      } finally { await file.close() }
+    } catch (error) {
+      if (error.code === 'ENOENT') return { state: 'none' }
+      return { state: 'unknown' }
+    }
+  }
+
+  async recoverStaleLock({ allowUnknown = false } = {}) {
+    let recovery
+    try { recovery = await open(this.recoveryPath, 'wx', 0o600) }
+    catch (error) { throw vaultError(error.code === 'EEXIST' ? 'vault_recovery_in_progress' : 'vault_io') }
+    try {
+      await recovery.writeFile(JSON.stringify({ version: 1, pid: process.pid, startedAt: Date.now(), token: randomUUID() }))
+      await recovery.sync()
+      let lease
+      try { lease = await open(this.leasePath, constants.O_RDONLY | noFollow | constants.O_NONBLOCK) }
+      catch (error) {
+        if (error.code === 'ENOENT') return { recovered: false }
+        throw vaultError('vault_lock_unknown')
+      }
+      let own
+      try {
+        own = await lease.stat()
+        if (!privateEntry(own, false) || own.size > 1024) throw vaultError('vault_lock_unknown')
+        let owner
+        try { owner = JSON.parse(await lease.readFile('utf8')) } catch { owner = undefined }
+        if (!ownerRecord(owner)) {
+          if (!allowUnknown || own.size > 1024) throw vaultError('vault_lock_unknown')
+        } else {
+          const alive = processAlive(owner.pid)
+          if (alive === true) throw vaultError('vault_in_use')
+          if (alive !== false && !allowUnknown) throw vaultError('vault_lock_unknown')
+        }
+      } finally { await lease.close() }
+
+      const current = await lstat(this.leasePath).catch((error) => {
+        if (error.code === 'ENOENT') return undefined
+        throw error
+      })
+      if (!current || current.dev !== own.dev || current.ino !== own.ino) throw vaultError('vault_lock_changed')
+      await unlink(this.leasePath)
+      return { recovered: true }
+    } finally {
+      const recoveryStat = await recovery.stat({ bigint: true }).catch(() => undefined)
+      await recovery.close().catch(() => {})
+      if (recoveryStat) {
+        const current = await lstat(this.recoveryPath, { bigint: true }).catch(() => undefined)
+        if (current?.dev === recoveryStat.dev && current?.ino === recoveryStat.ino) await unlink(this.recoveryPath).catch(() => {})
+      }
+    }
+  }
+
   async #acquire() {
     await this.#checkDirectory(true)
-    try { this.#lease = await open(this.leasePath, 'wx', 0o600) }
-    catch (error) { throw vaultError(error.code === 'EEXIST' ? 'vault_in_use' : 'vault_io') }
+    try {
+      this.#lease = await open(this.leasePath, 'wx', 0o600)
+      await this.#lease.writeFile(JSON.stringify({ version: 1, pid: process.pid, startedAt: Date.now(), token: randomUUID() }))
+      await this.#lease.sync()
+    } catch (error) {
+      if (this.#lease) await this.#release().catch(() => {})
+      throw vaultError(error.code === 'EEXIST' ? 'vault_in_use' : 'vault_io')
+    }
   }
 
   async #release() {

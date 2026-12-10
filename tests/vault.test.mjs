@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { randomUUID } from 'node:crypto'
 import { Vault } from '../bundle/vault.js'
 
 const passphrase = 'local fixture passphrase'
@@ -11,6 +12,13 @@ const device = { label: 'fixture', credential: { value: 'fixture-password-never-
 function validate(devices) {
   assert(Array.isArray(devices))
   for (const entry of devices) assert.equal(typeof entry.credential.value, 'string')
+}
+
+function deadPid() {
+  for (let pid = 100000; pid < 110000; pid++) {
+    try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return pid }
+  }
+  throw new Error('Could not find an unused process ID for the stale-lock fixture')
 }
 
 test('encrypted snapshots, cross-instance lease, restore, and lock invalidation', async () => {
@@ -29,6 +37,12 @@ test('encrypted snapshots, cross-instance lease, restore, and lock invalidation'
     const ciphertext = await readFile(path, 'utf8')
     assert(!ciphertext.includes(device.credential.value))
     if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+    const liveLock = await source.lockInfo()
+    assert.equal(liveLock.state, 'active')
+    assert.equal(liveLock.pid, process.pid)
+    await assert.rejects(second.recoverStaleLock(), { code: 'vault_in_use' })
+    await assert.rejects(second.recoverStaleLock({ allowUnknown: true }), { code: 'vault_in_use' })
+    assert.equal((await source.lockInfo()).state, 'active')
     await assert.rejects(second.unlock('wrong fixture passphrase'), { code: 'vault_in_use' })
     await assert.rejects(source.unlock(passphrase), { code: 'vault_already_unlocked' })
     assert.throws(() => { source.devices()[0].credential.value = 'mutated' }, TypeError)
@@ -50,9 +64,25 @@ test('encrypted snapshots, cross-instance lease, restore, and lock invalidation'
     await assert.rejects(stat(source.leasePath), { code: 'ENOENT' })
     // 模拟被强制退出的旧版本留下的空锁文件。
     await writeFile(source.leasePath, '', { flag: 'wx', mode: 0o600 })
-    await assert.rejects(second.unlock(passphrase), { code: 'vault_in_use' })
+    assert.deepEqual(await second.lockInfo(), { state: 'unknown' })
+    await assert.rejects(second.recoverStaleLock(), { code: 'vault_lock_unknown' })
+    assert.deepEqual(await second.recoverStaleLock({ allowUnknown: true }), { recovered: true })
+    await writeFile(source.leasePath, 'x'.repeat(1025), { flag: 'wx', mode: 0o600 })
+    assert.deepEqual(await second.lockInfo(), { state: 'unknown' })
+    await assert.rejects(second.recoverStaleLock({ allowUnknown: true }), { code: 'vault_lock_unknown' })
+    const stalePid = deadPid()
+    await writeFile(source.leasePath, JSON.stringify({ version: 1, pid: stalePid, startedAt: Date.now(), token: randomUUID() }), { flag: 'w', mode: 0o600 })
     assert.equal(await readFile(path, 'utf8'), ciphertext)
-    await rename(source.leasePath, join(root, 'saved.lock'))
+
+    const staleLock = await second.lockInfo()
+    assert.equal(staleLock.state, 'stale')
+    assert.equal(staleLock.pid, stalePid)
+    const attempts = await Promise.allSettled([source.recoverStaleLock(), second.recoverStaleLock()])
+    assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled' && attempt.value.recovered).length, 1)
+    for (const attempt of attempts) {
+      if (attempt.status === 'rejected') assert.equal(attempt.reason.code, 'vault_recovery_in_progress')
+    }
+    assert.equal((await source.lockInfo()).state, 'none')
     await assert.rejects(second.unlock('wrong fixture passphrase'), { code: 'vault_invalid' })
     const interrupted = second.unlock(passphrase)
     const locking = second.lock()

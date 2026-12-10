@@ -113,7 +113,7 @@ async function readAction(request) {
 
 const publicDevice = ({ id, revision, label, verified, ...device }) => ({ id, revision, label, verified, ...endpoint(device) })
 const publicFailures = new Set(['vault_locked', 'vault_exists', 'vault_uninitialized', 'vault_invalid', 'vault_conflict', 'vault_io',
-  'vault_in_use', 'vault_already_unlocked', 'vault_lock_cleanup_failed', 'restore_target_not_empty',
+  'vault_in_use', 'vault_already_unlocked', 'vault_lock_cleanup_failed', 'vault_lock_unknown', 'vault_lock_changed', 'vault_recovery_in_progress', 'restore_target_not_empty',
   'invalid_passphrase', 'backup_invalid', 'vault_limit', 'invalid_request', 'stale_device', 'device_limit', 'invalid_device',
   'invalid_credential', 'invalid_grant', 'invalid_transfer_directory', 'not_ready', 'busy', 'legacy_invalid', 'cleanup_failed', 'configuration_failed'])
 
@@ -208,8 +208,10 @@ export function apply(ctx, config) {
     const old = legacyDevice()
     const credentialConfigured = old ? (await ctx.credentials.describeRecord(`ssh-broker/${old.id}`)).configured : false
     const { state, devices } = visibleVault(await vault.status())
+    const lock = state === 'locked' ? await vault.lockInfo() : { state: 'none' }
     return {
       vault: state,
+      lock,
       devices: devices.map(publicDevice),
       legacy: old ? { ...old, credentialConfigured } : null,
       cleanupPending: Boolean(old && devices.some((device) => device.id === old.id && device.migrated === true)),
@@ -221,10 +223,12 @@ export function apply(ctx, config) {
 
   async function authorizationStatus(agentId) {
     const { state, devices } = visibleVault(await vault.status())
+    const lock = state === 'locked' ? await vault.lockInfo() : undefined
     const agent = closed ? undefined : ctx.agents.get(agentId)
     const available = state === 'unlocked' && Boolean(agent)
     return {
       vault: state,
+      ...(lock ? { lock } : {}),
       devices: available ? devices.filter(({ verified }) => verified).map(publicDevice) : [],
       active: Boolean(agent),
       // 轮询只观察状态，不能结算授权并由此重置凭据库空闲计时。
@@ -695,6 +699,9 @@ export function apply(ctx, config) {
     switch (action.action) {
       case 'initialize': await vault.initialize(action.passphrase); return { initialized: true }
       case 'unlock': await vault.unlock(action.passphrase); return { unlocked: true }
+      case 'recoverStaleLock':
+        if (action.confirm !== true || (action.confirmUnknown !== undefined && typeof action.confirmUnknown !== 'boolean')) invalid('invalid_request')
+        return vault.recoverStaleLock({ allowUnknown: action.confirmUnknown === true })
       case 'backup': return { archive: await vault.backup(action.passphrase) }
       case 'restore':
         if (action.confirm !== true) invalid('invalid_request')
