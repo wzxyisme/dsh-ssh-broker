@@ -23,6 +23,11 @@ try {
   assert.equal(realpathSync(fixtures), fixtures)
   rmSync(fixtures, { recursive: true })
 
+  // 插件只接受口令或私钥认证，不使用 ssh2 的 Pageant agent 辅助程序。
+  const pageantHelper = join(out, 'node_modules', 'ssh2', 'util', 'pagent.exe')
+  assert.equal(realpathSync(pageantHelper), pageantHelper)
+  rmSync(pageantHelper)
+
   const result = JSON.parse(npm(['pack', '--json', '--ignore-scripts', '--pack-destination', stage], { encoding: 'utf8' }))
   const packed = Array.isArray(result) ? result[0] : result['dsh-ssh-broker']
   assert.equal(packed.name, 'dsh-ssh-broker')
@@ -30,7 +35,7 @@ try {
   const paths = packed.files.map(file => file.path)
   const bundled = new Set(paths.filter(path => path.startsWith('node_modules/')).map(path => path.split('/')[1]))
   assert.deepEqual(bundled, new Set(['asn1', 'bcrypt-pbkdf', 'safer-buffer', 'ssh2', 'tweetnacl']))
-  assert(paths.every(path => !path.startsWith('node_modules/ssh2/test/') && !/\.(?:node|pem|key|ppk)$/.test(path)))
+  assert(paths.every(path => !path.startsWith('node_modules/ssh2/test/') && !/\.(?:node|pem|key|ppk|exe)$/.test(path)))
   for (const dependency of bundled) assert(paths.includes(`node_modules/${dependency}/LICENSE`))
 
   const archive = readFileSync(join(stage, packed.filename))
