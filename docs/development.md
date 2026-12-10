@@ -37,7 +37,7 @@ node --test tests/*.test.mjs
    tar -tzf dist/dsh-ssh-broker-0.7.3.tgz
    ```
 
-   脚本在临时目录运行 `npm ci --omit=optional --ignore-scripts`，保留 `ssh2` 的必需 JavaScript 依赖及许可证，剔除上游测试夹具。不要捆绑可选的 `cpu-features`、`nan` 或编译产物，也不要直接从源码目录发布。原生加速不是 SSH/SFTP 的运行前提。
+   脚本在临时目录运行 `npm ci --omit=optional --ignore-scripts`，保留 `ssh2` 的必需 JavaScript 依赖及其许可证，剔除上游测试夹具和插件未使用的 Pageant agent 可执行文件。不要捆绑可选的 `cpu-features`、`nan` 或其他编译产物，也不要直接从源码目录发布。原生加速不是 SSH/SFTP 的运行前提。
 3. 在独立的 DSH Web Profile 中，用 `dsh plugin --profile <test-profile> add <path-to-tgz>` 试装，不加 `--ignore-scripts`。检查包名、版本、组合配置和 Host 回归。
 4. 在已登录并启用 2FA 的终端发布上一步验证过的**同一个归档**：
 
