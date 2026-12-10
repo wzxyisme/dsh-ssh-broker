@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises'
@@ -13,6 +13,13 @@ import { commandName, toolNames } from '../bundle/composer.js'
 
 const { DSH_TEST_ROOT, DSH_TEST_SSH_PACKAGE } = process.env
 const sftpServer = ['/usr/lib/openssh/sftp-server', '/usr/libexec/openssh/sftp-server', '/usr/libexec/sftp-server'].find(existsSync)
+
+function deadPid() {
+  for (let pid = 100000; pid < 110000; pid++) {
+    try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return pid }
+  }
+  throw new Error('Could not find an unused process ID for the stale-lock fixture')
+}
 
 test('SSH composer confines task admission to the live receiving session and selected grant', {
   skip: !DSH_TEST_ROOT || !DSH_TEST_SSH_PACKAGE ? 'Set DSH_TEST_ROOT and DSH_TEST_SSH_PACKAGE to run the Host integration test.' : false,
@@ -158,6 +165,17 @@ test('SSH composer confines task admission to the live receiving session and sel
     await send({ action: 'lock' })
     assert.deepEqual(await list(first.id), { devices: [] })
     assert.throws(() => submit(choose(transfer, '上传附件')), /授权已失效/)
+    const vaultFile = join(directory, 'ssh-broker-vaults', `${createHash('sha256').update('fixture').digest('hex')}.json`)
+    await writeFile(`${vaultFile}.lock`, JSON.stringify({ version: 1, pid: deadPid(), startedAt: Date.now(), token: randomUUID() }), { flag: 'wx', mode: 0o600 })
+    assert.equal((await state()).lock.state, 'stale')
+    assert.deepEqual(await send({ action: 'recoverStaleLock' }, 409), { error: 'invalid_request' })
+    assert.deepEqual(await send({ action: 'recoverStaleLock', confirm: true }), { recovered: true })
+    assert.equal((await state()).lock.state, 'none')
+    await writeFile(`${vaultFile}.lock`, '', { flag: 'wx', mode: 0o600 })
+    assert.equal((await state()).lock.state, 'unknown')
+    assert.deepEqual(await send({ action: 'recoverStaleLock', confirm: true }, 409), { error: 'vault_lock_unknown' })
+    assert.deepEqual(await send({ action: 'recoverStaleLock', confirm: true, confirmUnknown: true }), { recovered: true })
+    assert.equal((await state()).lock.state, 'none')
     assert.equal(messages.length, 2)
 
     await t.test('会话授权跨越空闲期，随撤销、会话关闭或上锁失效', async (t) => {
@@ -193,7 +211,13 @@ test('SSH composer confines task admission to the live receiving session and sel
       t.mock.timers.tick(idleMs - 1)
       assert.equal((await authorizationStatus(second.id)).vault, 'unlocked')
       t.mock.timers.tick(1)
-      assert.deepEqual(await authorizationStatus(second.id), { vault: 'locked', devices: [], active: true, grants: [], busy: false })
+      let lockedStatus
+      for (let attempt = 0; attempt < 20; attempt++) {
+        lockedStatus = await authorizationStatus(second.id)
+        if (lockedStatus.lock?.state === 'none') break
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      assert.deepEqual(lockedStatus, { vault: 'locked', lock: { state: 'none' }, devices: [], active: true, grants: [], busy: false })
       await send({ action: 'unlock', passphrase })
       await authorize(a, first, { ttlSeconds: 1 })
       t.mock.timers.tick(1000)
@@ -207,7 +231,7 @@ test('SSH composer confines task admission to the live receiving session and sel
       await dispose()
       assert.equal(tools.size, 0)
       apply(ctx, { device: { get: () => ({}) } })
-      assert.deepEqual(await authorizationStatus(first.id), { vault: 'locked', devices: [], active: true, grants: [], busy: false })
+      assert.deepEqual(await authorizationStatus(first.id), { vault: 'locked', lock: { state: 'none' }, devices: [], active: true, grants: [], busy: false })
       assert.deepEqual((await state()).grants, [])
       await send({ action: 'unlock', passphrase })
       assert.deepEqual(await authorizationStatus(first.id), { vault: 'unlocked', devices, active: true, grants: [], busy: false })

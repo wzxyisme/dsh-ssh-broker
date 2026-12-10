@@ -12,6 +12,11 @@ window.__ModuleLoader__.load({
       sidebarCurrent: ['Current conversation', '当前会话'],
       sidebarInactive: ['This conversation is not active. Open or resume it before granting access.', '此会话尚未激活，请先打开或恢复会话，再授予权限。'],
       sidebarLocked: ['Unlock the vault to choose a saved device. Unlocking does not grant access.', '解锁后才能选择已保存的设备。解锁不会授予会话权限。'],
+      lockActive: ['The lock belongs to a running Host. Close that Harness instance, then refresh.', '锁由仍在运行的 Host 持有。请关闭对应的 Harness 实例后刷新。'],
+      lockStale: ['The recorded Host process has exited. Confirm that no other Harness instance uses this profile before recovery.', '记录中的 Host 进程已退出。恢复前请确认没有其他 Harness 实例正在使用此配置。'],
+      lockUnknown: ['This lock belongs to an older version or its owner could not be verified. Close every other Harness instance using this profile before confirming recovery.', '此锁来自旧版本或无法核实持有者。请先关闭所有其他使用此配置的 Harness 实例，再确认恢复。'],
+      lockRecoveryConfirm: ['I have closed every other Harness instance using this profile.', '我已关闭所有其他使用此配置的 Harness 实例。'],
+      recoverLock: ['Recover stale lock', '清理失效锁'],
       sidebarSetup: ['Set up a vault and add a device in Settings → SSH devices.', '请先在「设置 → SSH 设备」创建凭据库并添加设备。'],
       sidebarNoDevices: ['Add a device or verify its fingerprint in Settings → SSH devices.', '请在「设置 → SSH 设备」添加设备或核验主机指纹。'],
       sidebarUnavailable: ['Could not check SSH access.', '暂时无法读取 SSH 授权状态。'],
@@ -112,9 +117,12 @@ window.__ModuleLoader__.load({
       vault_locked: ['The vault is locked.', '凭据库已上锁。'], vault_exists: ['Vault already exists.', '凭据库已存在。'], vault_uninitialized: ['Create the vault first.', '请先创建凭据库。'],
       vault_invalid: ['Vault unavailable. Check the passphrase or recover from a backup.', '无法打开凭据库。请核对口令，或从备份恢复。'],
       vault_conflict: ['The vault data changed. Refresh and retry.', '凭据库数据已变化，请刷新后重试。'],
-      vault_in_use: ['A vault lock file already exists. Close any other instance using this profile. If the previous Host already stopped, see the vault recovery instructions.', '凭据库已有锁文件。请退出使用此配置的其他实例。若上次的宿主进程已经退出，请按操作手册排查残留锁文件。'],
+      vault_in_use: ['The vault is still held by a running Host. Close that Harness instance, then retry.', '凭据库仍由运行中的 Host 占用。请关闭对应的 Harness 实例后重试。'],
       vault_already_unlocked: ['The vault is already unlocked. Refresh its status.', '凭据库已解锁，请刷新状态。'],
-      vault_lock_cleanup_failed: ['Could not remove the vault lock file. Refresh and see the vault recovery instructions.', '无法清理凭据库锁文件。请刷新状态，并按操作手册排查锁文件。'],
+      vault_lock_cleanup_failed: ['Could not release the vault lock. Refresh the status before retrying.', '无法释放凭据库锁，请刷新状态后重试。'],
+      vault_lock_unknown: ['The lock owner could not be verified. No files were changed.', '无法确认锁的持有者，没有修改任何文件。'],
+      vault_lock_changed: ['The lock changed during recovery. Refresh the status before retrying.', '恢复过程中锁状态发生变化，请刷新状态后重试。'],
+      vault_recovery_in_progress: ['Another recovery is in progress. Refresh the status and retry if needed.', '另一个实例正在处理锁恢复，请刷新状态后再试。'],
       restore_target_not_empty: ['Restore requires an empty vault.', '恢复备份需要空凭据库。'], vault_io: ['Could not access the vault.', '无法访问凭据库。'],
       invalid_passphrase: ['Use a passphrase of 12 to 1024 bytes.', '口令长度须为 12 至 1024 字节。'], backup_invalid: ['Check the backup file and its passphrase.', '请检查备份文件及其口令。'],
       legacy_invalid: ['No matching legacy credential was found.', '找不到匹配的旧凭据。'], cleanup_failed: ['Legacy cleanup is pending. Check the old record and retry.', '旧记录待清理，请核对后重试。'],
@@ -683,14 +691,23 @@ window.__ModuleLoader__.load({
           !view && !unknown && muted(t('loading'), { role: 'status' }),
           view && !view.active && muted(t('sidebarInactive')),
           view?.active && view.vault === 'uninitialized' && muted(t('sidebarSetup')),
-          view?.active && view.vault === 'locked' && h('form', {
-            className: 'ssh-card ssh-stack', onSubmit: submitForm((data) => {
-              if (!disabled) void mutate({ action: 'unlock', passphrase: data.get('passphrase') },
-                () => { returnFocus.current = 'heading' }, () => { returnFocus.current = 'input' })
-            }),
-          }, h('h3', null, t('locked')), muted(t('sidebarLocked')),
-          field(t('passphrase'), input('passphrase', { ref: unlockInput, type: 'password', required: true, maxLength: 1024, autoComplete: 'current-password' })),
-          actions(button(t('unlock'), { ref: unlockButton, type: 'submit', variant: 'primary', 'aria-disabled': disabled }))),
+          view?.active && view.vault === 'locked' && h('section', { className: 'ssh-card ssh-stack' },
+            h('h3', null, t('locked')),
+            view.lock?.state === 'none' && h(ReactFragment, null, muted(t('sidebarLocked')),
+              h('form', { className: 'ssh-stack', onSubmit: submitForm((data) => {
+                if (!disabled) void mutate({ action: 'unlock', passphrase: data.get('passphrase') },
+                  () => { returnFocus.current = 'heading' }, () => { returnFocus.current = 'input' })
+              }) },
+              field(t('passphrase'), input('passphrase', { ref: unlockInput, type: 'password', required: true, maxLength: 1024, autoComplete: 'current-password' })),
+              actions(button(t('unlock'), { ref: unlockButton, type: 'submit', variant: 'primary', 'aria-disabled': disabled })))),
+            view.lock?.state === 'active' && muted(`${t('lockActive')} (${view.lock.pid})`, { role: 'status' }),
+            (view.lock?.state === 'stale' || view.lock?.state === 'unknown') && h(ReactFragment, null,
+              h('p', { className: view.lock.state === 'unknown' ? 'ssh-muted' : 'ssh-error', role: view.lock.state === 'unknown' ? 'status' : 'alert' }, t(view.lock.state === 'unknown' ? 'lockUnknown' : 'lockStale')),
+              h('form', { className: 'ssh-stack', onSubmit: submitForm((data) => {
+                if (!disabled) void mutate({ action: 'recoverStaleLock', confirm: data.has('confirmRecovery'), confirmUnknown: view.lock.state === 'unknown' })
+              }) },
+              check('confirmRecovery', t('lockRecoveryConfirm')),
+              actions(button(t('recoverLock'), { type: 'submit', variant: 'secondary', 'aria-disabled': disabled }))))),
           view?.active && unlocked && h(ReactFragment, null,
             h('section', { className: 'ssh-stack' },
               h('h3', null, t('sidebarActive')),
@@ -845,7 +862,25 @@ window.__ModuleLoader__.load({
         unlocked && !unknown && grants.some((grant) => grant.status === 'active' && grant.duration === 'session') && muted(t('vaultIdlePaused')),
         view?.vault === 'uninitialized' && muted(t('vaultHelp')),
         view?.vault === 'uninitialized' && actionForm('initialize', 'passphrase'),
-        view?.vault === 'locked' && actionForm('unlock', 'passphrase'))
+        view?.vault === 'locked' && view.lock?.state === 'none' && actionForm('unlock', 'passphrase'),
+        view?.vault === 'locked' && view.lock?.state === 'active' && h('p', { className: 'ssh-muted', role: 'status' }, `${t('lockActive')} (${view.lock.pid})`),
+        view?.vault === 'locked' &&
+          (view.lock?.state === 'stale' || view.lock?.state === 'unknown') &&
+          h('div', { className: 'ssh-stack' },
+            h('p', {
+              className: view.lock.state === 'unknown' ? 'ssh-muted' : 'ssh-error',
+              role: view.lock.state === 'unknown' ? 'status' : 'alert',
+            }, t(view.lock.state === 'unknown' ? 'lockUnknown' : 'lockStale')),
+            h('form', {
+              className: 'ssh-stack',
+              onSubmit: submitForm((data) => void mutate({
+                action: 'recoverStaleLock', confirm: data.has('confirmRecovery'), confirmUnknown: view.lock.state === 'unknown',
+              })),
+            },
+            check('confirmRecovery', t('lockRecoveryConfirm')),
+            actions(submit(t('recoverLock'), disabled, 'secondary')))
+          )
+      )
       const deviceList = h('section', { className: 'ssh-stack' },
         h('div', { className: 'ssh-head' }, h('h2', null, t('devices')),
           button(t('add'), { ref: addDeviceButton, disabled, 'aria-expanded': editor?.id === '', onClick: (event) => openEditor({ id: '' }, event) })),
