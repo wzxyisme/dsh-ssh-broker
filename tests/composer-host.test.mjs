@@ -45,30 +45,64 @@ test('SSH composer confines task admission to the live receiving session and sel
   try { ({ apply } = await import('../bundle/host.js')) }
   finally { hooks.deregister() }
 
+  const { Context } = hostRequire('@deepseek-ai/cordis')
+  const connectionPlugin = hostRequire('@deepseek-ai/dsh-client-connection')
+  const connectionRoot = new Context()
+  connectionRoot.plugin(connectionPlugin, { trustedHosts: [] })
+  const { connection, 'connection.authentication': authentication } = await new Promise((resolve) =>
+    connectionRoot.inject(['connection', 'connection.authentication'], (scope) => resolve(scope)))
+  const loginPeer = connection.createPeer({ principal: { kind: 'owner' } })
+  const guestPeer = connection.createPeer({ principal: { kind: 'guest' } })
+  assert.notEqual(loginPeer, connection.browserPeer)
+  authentication.register({ authenticate: () => loginPeer })
+  const sharedFetch = connection.createSharedFetchHandler('/api')
+
   const directory = await mkdtemp(join(tmpdir(), 'ssh-composer-test-'))
   const messages = []
   const first = { id: 'first', followup: (message) => messages.push(message) }
   const second = { id: 'second' }
   const agents = new Map([[first.id, first], [second.id, second]])
-  const peer = {}
   const tools = new Map()
   let command
-  let route
-  let dispose
+  const disposers = []
+  const dispose = async () => {
+    while (disposers.length) await disposers.pop()?.()
+  }
   const events = new Map()
   const ctx = {
     agents: { get: (id) => agents.get(id), list: () => [...agents.values()] },
     fiber: { entry: { id: 'fixture' } }, profileContext: { dir: directory },
-    connection: { browserPeer: peer, admit: () => ({ peer }), fetch: { register: (definition) => { route = definition } } },
+    connection: {
+      browserPeer: connection.browserPeer,
+      admit: (request) => connection.admit(request),
+      fetch: {
+        register(definition) {
+          const stop = connection.fetch.register(definition)
+          disposers.push(stop)
+          return stop
+        },
+      },
+    },
     tools: { register: (tool, options) => { tools.set(tool.name, { tool, ...options }); return () => tools.delete(tool.name) } },
     inject: (deps, fn) => { assert.deepEqual(deps, ['commands']); fn({ commands: { register: (definition) => { command = definition } } }) },
-    effect: (fn) => { dispose = fn() }, on: (name, fn) => events.set(name, fn),
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') disposers.push(stop)
+      return () => stop?.()
+    },
+    on: (name, fn) => events.set(name, fn),
   }
   const send = async (body, status = 200, origin = 'http://localhost', signal) => {
-    const response = await route.fetch(new Request('http://localhost/api/dsh-ssh-broker', {
-      method: 'POST', headers: { origin, host: 'localhost', 'content-type': 'application/json' },
-      body: JSON.stringify(body), signal,
-    }))
+    const request = new Request('http://localhost/api/dsh-ssh-broker', {
+      method: 'POST',
+      headers: { ...(origin === null ? {} : { origin }), host: 'localhost', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+    const admission = connection.admit(request)
+    const response = 'rejection' in admission
+      ? Response.json({ error: 'forbidden' }, { status: admission.rejection })
+      : await sharedFetch.fetch(request, admission.peer)
     const data = await response.json()
     assert.equal(response.status, status, JSON.stringify(data))
     return data
@@ -127,6 +161,20 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert.deepEqual(await authorizationStatus(agentId), { vault: 'unlocked', devices: [], active: false, grants: [], busy: false })
     }
     assert.deepEqual(await send({ action: 'authorizationStatus', agentId: first.id }, 403, 'http://foreign.example'), { error: 'forbidden' })
+    assert.equal((await sharedFetch.fetch(new Request('http://dsh.internal/api/dsh-ssh-broker', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'authorizationStatus', agentId: first.id }),
+    }), connection.browserPeer)).status, 200)
+    assert.equal((await sharedFetch.fetch(new Request('http://dsh.internal/api/dsh-ssh-broker', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'authorizationStatus', agentId: first.id }),
+    }), guestPeer)).status, 403)
+    const crossSite = await sharedFetch.fetch(new Request('http://dsh.internal/api/dsh-ssh-broker', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' },
+      body: JSON.stringify({ action: 'authorizationStatus', agentId: first.id }),
+    }), loginPeer)
+    assert.equal(crossSite.status, 403)
+    assert.deepEqual(await crossSite.json(), { error: 'forbidden' })
     assert.deepEqual(await send({ action: 'revoke', id: scopedTransferGrant.id, agentId: first.id }, 409), { error: 'invalid_grant' })
     agents.set(first.id, { ...first })
     assert.deepEqual((await authorizationStatus(first.id)).grants, [])
@@ -993,7 +1041,8 @@ test('SSH composer confines task admission to the live receiving session and sel
       }
     })
   } finally {
-    await dispose?.()
+    await dispose()
+    await connectionRoot.fiber.dispose()
     assert(directory.startsWith(join(tmpdir(), 'ssh-composer-test-')))
     await rm(directory, { recursive: true, force: true })
   }

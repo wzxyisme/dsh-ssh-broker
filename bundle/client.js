@@ -249,11 +249,12 @@ window.__ModuleLoader__.load({
     const describe = (device) => `${device.username}@${device.host}:${device.port}`
 
     async function call(body, signal, timeoutMs = 10_000) {
-      const response = await fetch('api/dsh-ssh-broker', {
+      const transportFetch = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch
+      const response = await transportFetch('api/dsh-ssh-broker', {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
       })
-      const data = await response.json()
+      const data = await response.json().catch(() => ({}))
       if (!response.ok) throw Error(Object.hasOwn(labels, data.error) ? data.error : 'unavailable')
       return data
     }
