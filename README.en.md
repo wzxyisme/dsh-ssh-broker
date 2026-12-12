@@ -8,8 +8,8 @@ SSH Broker is an unofficial plugin for [DeepSeek Harness](https://github.com/dee
 
 | Component | Requirement |
 | --- | --- |
-| DeepSeek Harness | **Web `0.2.2-rc.5`**; the bundle manifest pins this version |
-| Node.js | `>=24`; tested on Linux with Node.js `24.22.1` |
+| DeepSeek Harness | **Web `>=0.2.2-rc.5 <0.4.0-0`**; verified on `0.2.2-rc.5` and `0.3.0-rc.1` |
+| Node.js | `>=24`; tested on Linux with Node.js `24.22.1` and `26.15.0` |
 | Remote device | An SSH service reachable from the DSH Host; file operations also require SFTP |
 
 Native desktop clients and non-Linux hosts have not been verified. Workspace-file uploads, verification, and replacement need access to the local workspace and Linux `/proc/self/fd` on the DSH Host.

@@ -8,8 +8,8 @@ SSH Broker 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 
 | 项目 | 要求 |
 | --- | --- |
-| DeepSeek Harness | **Web `0.2.2-rc.5`**；安装清单锁定该版本 |
-| Node.js | `>=24`；在 Linux、Node.js `24.22.1` 上验证 |
+| DeepSeek Harness | **Web `>=0.2.2-rc.5 <0.4.0-0`**；已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` 验证 |
+| Node.js | `>=24`；在 Linux、Node.js `24.22.1` 与 `26.15.0` 上验证 |
 | 远端 | 可从 DSH Host 访问的 SSH 服务；文件操作另需 SFTP 支持 |
 
 原生桌面客户端及非 Linux Host 未验证。工作区文件上传、校验和替换需要 Host 可访问本机工作区并提供 Linux `/proc/self/fd`。
