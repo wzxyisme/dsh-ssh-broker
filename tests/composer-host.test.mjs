@@ -27,12 +27,15 @@ test('SSH composer confines task admission to the live receiving session and sel
   const hostRequire = createRequire(resolve(DSH_TEST_ROOT, 'package.json'))
   const sshRequire = createRequire(resolve(DSH_TEST_SSH_PACKAGE, 'package.json'))
   const { Client, Server, utils } = sshRequire('ssh2')
+  let resolving = false
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL?.startsWith(new URL('../bundle/', import.meta.url).href)) {
+      if (!resolving && context.parentURL?.startsWith(new URL('../bundle/', import.meta.url).href)) {
         if (specifier.startsWith('@deepseek-ai/') || specifier === 'ssh2') {
           const require = specifier === 'ssh2' ? sshRequire : hostRequire
-          return next(pathToFileURL(require.resolve(specifier)).href, context)
+          resolving = true
+          try { return next(pathToFileURL(require.resolve(specifier)).href, context) }
+          finally { resolving = false }
         }
       }
       return next(specifier, context)

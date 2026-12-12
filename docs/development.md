@@ -16,7 +16,7 @@
 node --test tests/vault.test.mjs
 ```
 
-完整回归需要 DSH `0.2.2-rc.5`、能解析 `ssh2` 的已安装插件目录，以及 Linux 上的 OpenSSH `sftp-server`（例如 Debian/Ubuntu 的 `openssh-sftp-server` 包）。运行：
+完整回归需要兼容范围内的 DSH 安装（已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` 上验证）、能解析 `ssh2` 的已安装插件目录，以及 Linux 上的 OpenSSH `sftp-server`（例如 Debian/Ubuntu 的 `openssh-sftp-server` 包）。运行：
 
 ```sh
 DSH_TEST_ROOT=/absolute/path/to/dsh-installation \
