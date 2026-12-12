@@ -1,5 +1,10 @@
 # 变更日志 / Changelog
 
+## 0.7.8
+
+- 修复在 DSH `0.2.3-alpha.4` 及 `0.3.0-rc.1` 上管理接口返回 `403` 导致无法查看凭据库状态或输入口令解锁的问题：不再重复校验 `browserPeer` 与仅限回环的 `Origin`，改由 DSH `ctx.connection.fetch.register` 执行来源与 `owner` Peer 鉴权。
+- 前端请求优先使用 `globalThis.__DSH_TRANSPORT__?.fetch`，兼容桌面端与自定义传输载体。
+
 ## 0.7.7
 
 - 放宽 `engines.dsh` 兼容范围为 `>=0.2.2-rc.5 <0.4.0-0`（覆盖 DSH `0.2.x` 与 `0.3.x`，排除尚未验证的 `0.4.0` 预发布版），并完成 DSH `0.3.0-rc.1`（Node `26.15.0`）集成与安装回归。

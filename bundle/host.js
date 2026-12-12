@@ -74,17 +74,6 @@ function validateDevices(devices) {
   }
 }
 
-function sameOrigin(request) {
-  try {
-    const origin = request.headers.get('origin')
-    const url = new URL(origin)
-    return url.origin === origin && /^https?:$/.test(url.protocol) &&
-      ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) &&
-      url.host === new URL(`${url.protocol}//${request.headers.get('host')}`).host &&
-      request.headers.get('sec-fetch-site') !== 'cross-site'
-  } catch { return false }
-}
-
 async function readAction(request) {
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '')) return fail('invalid_request', 415)
   if (!request.body) return fail('invalid_request')
@@ -863,8 +852,8 @@ export function apply(ctx, config) {
   ctx.connection.fetch.register({
     path: route, methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
-      const admission = ctx.connection.admit(request)
-      if (admission.peer !== ctx.connection.browserPeer || !sameOrigin(request)) return fail('forbidden', admission.rejection ?? 403)
+      // DSH Connection 已在进入精确路由前校验来源与 owner Peer；保留跨站头作为兜底拦截。
+      if (request.headers.get('sec-fetch-site') === 'cross-site') return fail('forbidden', 403)
       try {
         const action = await readAction(request)
         if (action instanceof Response) return action
