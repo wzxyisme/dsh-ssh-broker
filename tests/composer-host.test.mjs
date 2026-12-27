@@ -47,26 +47,65 @@ test('SSH composer confines task admission to the live receiving session and sel
 
   const { Context } = hostRequire('@deepseek-ai/cordis')
   const { ToolsService } = hostRequire('@deepseek-ai/dsh-tools')
-  const NativeToolRegistry = hostRequire('@deepseek-ai/dsh-tool-registry-native')
+  const resolveOptional = (specifier) => {
+    try { return hostRequire.resolve(specifier) }
+    catch (error) {
+      if (error?.code === 'MODULE_NOT_FOUND') return undefined
+      throw error
+    }
+  }
+  const nativeToolRegistryPath = resolveOptional('@deepseek-ai/dsh-tool-registry-native')
+  const NativeToolRegistry = nativeToolRegistryPath ? hostRequire(nativeToolRegistryPath) : undefined
   const { createScope } = hostRequire('@deepseek-ai/dsh-scope')
   const connectionPlugin = hostRequire('@deepseek-ai/dsh-client-connection')
   const connectionRoot = new Context()
+  // DSH 0.2.2-rc.5 的 dsh-client-connection 依赖 credentials 并通过签名的 BrowserAuth Cookie 鉴权，
+  // 0.2.3-alpha.4 起改为提供 connection.authentication 服务。
+  const usesLegacyAuth = Boolean(connectionPlugin.inject?.includes('credentials'))
+  if (usesLegacyAuth) {
+    const records = new Map()
+    connectionRoot.provide('credentials', {
+      async modifyRecord(key, fn) {
+        const next = await fn(records.get(key))
+        if (next !== undefined) records.set(key, next)
+        return records.get(key)
+      },
+    })
+  }
   connectionRoot.plugin(connectionPlugin, { trustedHosts: [] })
-  const { connection, 'connection.authentication': authentication } = await new Promise((resolve) =>
-    connectionRoot.inject(['connection', 'connection.authentication'], (scope) => resolve(scope)))
+  const connScope = await new Promise((resolve) =>
+    connectionRoot.inject(usesLegacyAuth ? ['connection'] : ['connection', 'connection.authentication'], (scope) => resolve(scope)))
+  const connection = connScope.connection
   const loginPeer = connection.createPeer({ principal: { kind: 'owner' } })
   const guestPeer = connection.createPeer({ principal: { kind: 'guest' } })
   assert.notEqual(loginPeer, connection.browserPeer)
-  authentication.register({ authenticate: () => loginPeer })
+  let authCookie
+  if (usesLegacyAuth) {
+    const authUrl = new URL(connection.browserAuth.authenticatedUrl('http://localhost/'))
+    let setCookie
+    connection.browserAuth.authorizeIndex(
+      { method: 'GET', url: `${authUrl.pathname}${authUrl.search}`, headers: { host: 'localhost' } },
+      { writeHead: (_status, headers) => { setCookie = headers['set-cookie'] }, end: () => {} },
+      false,
+    )
+    assert(typeof setCookie === 'string' && setCookie.includes('='))
+    authCookie = setCookie.split(';')[0]
+  } else {
+    connScope['connection.authentication'].register({ authenticate: () => loginPeer })
+  }
   const sharedFetch = connection.createSharedFetchHandler('/api')
 
   const toolsRoot = new Context()
   toolsRoot.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, getSectionOrder: () => 0 })
   toolsRoot.plugin(ToolsService)
-  toolsRoot.plugin(NativeToolRegistry)
+  if (NativeToolRegistry) toolsRoot.plugin(NativeToolRegistry)
   const toolsScope = await new Promise((resolve) => toolsRoot.inject(['tools'], (scope) => resolve(scope)))
   const toolsService = toolsScope.tools
-  const visibleToolNames = (agent) => toolsService.getAll(agent).map(({ name }) => name).sort()
+  // DSH 0.2.2-rc.5 没有 getAll()，回退到 view(scope).visible；0.3.x / 0.4.x 走 getAll()。
+  const visibleTools = (agent) => typeof toolsService.getAll === 'function'
+    ? toolsService.getAll(agent)
+    : [...toolsService.view(agent).visible.values()]
+  const visibleToolNames = (agent) => visibleTools(agent).map(({ name }) => name).sort()
   const transferToolNames = [toolNames.download, toolNames.list, toolNames.replace, toolNames.upload, toolNames.verify].sort()
 
   const directory = await mkdtemp(join(tmpdir(), 'ssh-composer-test-'))
@@ -80,7 +119,7 @@ test('SSH composer confines task admission to the live receiving session and sel
   const agents = new Map([[first.id, first], [second.id, second]])
   const capturedTools = new Map()
   const captureVisibleTools = (agent) => {
-    for (const tool of toolsService.getAll(agent)) capturedTools.set(tool.name, tool)
+    for (const tool of visibleTools(agent)) capturedTools.set(tool.name, tool)
   }
   let command
   const disposers = []
@@ -114,7 +153,12 @@ test('SSH composer confines task admission to the live receiving session and sel
   const send = async (body, status = 200, origin = 'http://localhost', signal) => {
     const request = new Request('http://localhost/api/dsh-ssh-broker', {
       method: 'POST',
-      headers: { ...(origin === null ? {} : { origin }), host: 'localhost', 'content-type': 'application/json' },
+      headers: {
+        ...(origin === null ? {} : { origin }),
+        ...(authCookie ? { cookie: authCookie } : {}),
+        host: 'localhost',
+        'content-type': 'application/json',
+      },
       body: JSON.stringify(body),
       signal,
     })

@@ -161,6 +161,7 @@ export function apply(ctx, config) {
 
   function syncAgentTools(agent) {
     if (!agent) return
+    // 仅观察当前授权状态，避免在 end() / 同步流程中递归结算其他授权或重置凭据库空闲计时。
     const active = closed ? [] : [...grants.values()].filter((grant) =>
       grant.agent === agent && grant.status === 'active' && current(grant, { settle: false }))
     const wantShell = active.some(canShell)
