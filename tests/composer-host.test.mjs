@@ -46,6 +46,9 @@ test('SSH composer confines task admission to the live receiving session and sel
   finally { hooks.deregister() }
 
   const { Context } = hostRequire('@deepseek-ai/cordis')
+  const { ToolsService } = hostRequire('@deepseek-ai/dsh-tools')
+  const NativeToolRegistry = hostRequire('@deepseek-ai/dsh-tool-registry-native')
+  const { createScope } = hostRequire('@deepseek-ai/dsh-scope')
   const connectionPlugin = hostRequire('@deepseek-ai/dsh-client-connection')
   const connectionRoot = new Context()
   connectionRoot.plugin(connectionPlugin, { trustedHosts: [] })
@@ -57,12 +60,28 @@ test('SSH composer confines task admission to the live receiving session and sel
   authentication.register({ authenticate: () => loginPeer })
   const sharedFetch = connection.createSharedFetchHandler('/api')
 
+  const toolsRoot = new Context()
+  toolsRoot.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, getSectionOrder: () => 0 })
+  toolsRoot.plugin(ToolsService)
+  toolsRoot.plugin(NativeToolRegistry)
+  const toolsScope = await new Promise((resolve) => toolsRoot.inject(['tools'], (scope) => resolve(scope)))
+  const toolsService = toolsScope.tools
+  const visibleToolNames = (agent) => toolsService.getAll(agent).map(({ name }) => name).sort()
+  const transferToolNames = [toolNames.download, toolNames.list, toolNames.replace, toolNames.upload, toolNames.verify].sort()
+
   const directory = await mkdtemp(join(tmpdir(), 'ssh-composer-test-'))
   const messages = []
   const first = { id: 'first', followup: (message) => messages.push(message) }
   const second = { id: 'second' }
+  const firstScope = createScope(toolsScope, first)
+  const secondScope = createScope(toolsScope, second)
+  first.ctx = firstScope.ctx
+  second.ctx = secondScope.ctx
   const agents = new Map([[first.id, first], [second.id, second]])
-  const tools = new Map()
+  const capturedTools = new Map()
+  const captureVisibleTools = (agent) => {
+    for (const tool of toolsService.getAll(agent)) capturedTools.set(tool.name, tool)
+  }
   let command
   const disposers = []
   const dispose = async () => {
@@ -83,7 +102,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         },
       },
     },
-    tools: { register: (tool, options) => { tools.set(tool.name, { tool, ...options }); return () => tools.delete(tool.name) } },
+    tools: { register: () => { throw new Error('SSH Broker must register tools per agent scope, not globally') } },
     inject: (deps, fn) => { assert.deepEqual(deps, ['commands']); fn({ commands: { register: (definition) => { command = definition } } }) },
     effect: (fn) => {
       const stop = fn()
@@ -117,17 +136,9 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.equal(command.name, commandName)
     assert.equal(command.recordInput, false)
     assert.equal(command.input.attachments, true)
-    assert.deepEqual([...tools.keys()].sort(), Object.values(toolNames).sort())
-    for (const { tool } of tools.values()) {
-      assert.doesNotMatch(tool.description, /\p{Script=Han}/u)
-      for (const { description } of Object.values(tool.parameters.properties)) {
-        assert(description)
-        assert.doesNotMatch(description, /\p{Script=Han}/u)
-      }
-    }
-    assert.equal(tools.get(toolNames.exec).tool.parameters.additionalProperties, false)
-    assert.match(tools.get(toolNames.exec).tool.parameters.properties.workdir.description, /Absolute.*empty string/)
-    assert.match(tools.get(toolNames.upload).tool.parameters.properties.attachment.description, /exactly one of attachment or workspacePath/)
+    assert.deepEqual(visibleToolNames(undefined), [])
+    assert.deepEqual(visibleToolNames(first), [])
+    assert.deepEqual(visibleToolNames(second), [])
     assert.deepEqual(await list(first.id), { devices: [] })
     assert.throws(() => submit('读取系统信息'), /没有有效的 SSH 授权/)
     assert.deepEqual(await authorizationStatus(first.id), { vault: 'uninitialized', devices: [], active: true, grants: [], busy: false })
@@ -151,6 +162,22 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.deepEqual((await authorizationStatus(first.id)).grants, [])
     await send({ ...sidebarGrant, confirm: true })
     await authorize(b, second, { shell: false, transferDirectory: '/inbox' })
+    assert.deepEqual(visibleToolNames(undefined), [])
+    assert.deepEqual(visibleToolNames(first), [toolNames.exec])
+    assert.deepEqual(visibleToolNames(second), transferToolNames)
+    captureVisibleTools(first)
+    captureVisibleTools(second)
+    assert.deepEqual([...capturedTools.keys()].sort(), Object.values(toolNames).sort())
+    for (const tool of capturedTools.values()) {
+      assert.doesNotMatch(tool.description, /\p{Script=Han}/u)
+      for (const { description } of Object.values(tool.parameters.properties)) {
+        assert(description)
+        assert.doesNotMatch(description, /\p{Script=Han}/u)
+      }
+    }
+    assert.equal(capturedTools.get(toolNames.exec).parameters.additionalProperties, false)
+    assert.match(capturedTools.get(toolNames.exec).parameters.properties.workdir.description, /Absolute.*empty string/)
+    assert.match(capturedTools.get(toolNames.upload).parameters.properties.attachment.description, /exactly one of attachment or workspacePath/)
     const [scopedShellGrant] = (await authorizationStatus(first.id)).grants
     const [scopedTransferGrant] = (await authorizationStatus(second.id)).grants
     assert.deepEqual((await authorizationStatus(first.id)).grants.map(({ deviceId, agentId, status }) => [deviceId, agentId, status]), [[a, first.id, 'active']])
@@ -184,8 +211,8 @@ test('SSH composer confines task admission to the live receiving session and sel
     const [other] = (await list(second.id)).devices
     assert.deepEqual(Object.keys(shell).sort(), ['label', 'selection', 'shell', 'suffix', 'transfer'])
     assert.notEqual(shell.suffix, other.suffix)
-    assert( tools.get(toolNames.exec).when({ agent: first }))
-    assert(!tools.get(toolNames.exec).when({ agent: second }))
+    assert.deepEqual(visibleToolNames(first), [toolNames.exec])
+    assert.deepEqual(visibleToolNames(second), transferToolNames)
     assert.throws(() => submit(choose(other, '读取系统信息')), /授权已失效/)
     assert.throws(() => submit('读取系统信息', { agent: { ...first } }), /没有有效的 SSH 授权/)
     assert.throws(() => submit('读取系统信息', { signal: AbortSignal.abort() }), { name: 'AbortError' })
@@ -198,8 +225,10 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.doesNotMatch(messages[0].content[0].text, /dsh_ssh_broker_upload|fixture-only-password/)
     assert.deepEqual(await send({ action: 'revoke', id: scopedTransferGrant.id, agentId: second.id }), { revoked: true })
     assert.deepEqual((await authorizationStatus(second.id)).grants, [])
+    assert.deepEqual(visibleToolNames(second), [])
     assert.equal((await authorizationStatus(first.id)).grants[0].id, shellGrant.id)
     await authorize(b, first, { shell: false, transferDirectory: '/inbox' })
+    assert.deepEqual(visibleToolNames(first), Object.values(toolNames).sort())
     assert.throws(() => submit('读取系统信息'), /多台已授权设备/)
     const transfer = (await list(first.id)).devices.find((device) => device.transfer)
     const attachment = { type: 'file', attachment: { attachmentId: 'fixture', name: 'fixture.txt', bytes: 1 } }
@@ -211,9 +240,48 @@ test('SSH composer confines task admission to the live receiving session and sel
     assert.match(messages[1].content[1].text, /dsh_ssh_broker_replace/)
     assert.doesNotMatch(messages[1].content[1].text, /dsh_ssh_broker_exec|--device|fixture-only-password/)
     await send({ action: 'revoke', id: shellGrant.id })
+    assert.deepEqual(visibleToolNames(first), transferToolNames)
     await authorize(a, first)
+    assert.deepEqual(visibleToolNames(first), Object.values(toolNames).sort())
     assert.throws(() => submit(choose(shell, '读取系统信息')), /授权已失效/)
+    // 同会话双 Shell 授权共享同一份工具注册，撤一条不影响另一条。
+    const firstTransferGrant = (await state()).grants.find(({ deviceId, status }) => deviceId === b && status === 'active')
+    const firstShellGrantA = (await state()).grants.find(({ deviceId, status }) => deviceId === a && status === 'active')
+    await send({ action: 'revoke', id: firstTransferGrant.id })
+    await authorize(b, first, { shell: true })
+    assert.deepEqual(visibleToolNames(first), [toolNames.exec])
+    await send({ action: 'revoke', id: firstShellGrantA.id })
+    assert.deepEqual(visibleToolNames(first), [toolNames.exec])
+    // 注册失败时回滚当前批次并拒绝授权，不残留 grant 或半套工具。
+    let flakyCalls = 0
+    let flakyDisposed = 0
+    const flaky = {
+      id: 'flaky',
+      ctx: {
+        get: (name) => name === 'tools' ? {
+          register: () => {
+            flakyCalls++
+            if (flakyCalls === 3) throw new Error('fixture: scope closed mid-register')
+            return () => { flakyDisposed++ }
+          },
+        } : undefined,
+      },
+    }
+    agents.set(flaky.id, flaky)
+    await send({ action: 'revoke', id: (await state()).grants.find(({ deviceId, status }) => deviceId === b && status === 'active').id })
+    assert.deepEqual(visibleToolNames(first), [])
+    assert.deepEqual(await send({
+      action: 'grant', deviceId: a, agentId: flaky.id, ttlSeconds: 300, confirm: true, shell: true, transferDirectory: '/inbox',
+    }, 409), { error: 'not_ready' })
+    assert.equal(flakyCalls, 3)
+    assert.equal(flakyDisposed, 2)
+    assert.deepEqual((await authorizationStatus(flaky.id)).grants, [])
+    agents.delete(flaky.id)
+    await authorize(a, first)
+    assert.deepEqual(visibleToolNames(first), [toolNames.exec])
     await send({ action: 'lock' })
+    assert.deepEqual(visibleToolNames(first), [])
+    assert.deepEqual(visibleToolNames(second), [])
     assert.deepEqual(await list(first.id), { devices: [] })
     assert.throws(() => submit(choose(transfer, '上传附件')), /授权已失效/)
     const vaultFile = join(directory, 'ssh-broker-vaults', `${createHash('sha256').update('fixture').digest('hex')}.json`)
@@ -251,12 +319,16 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert(active.every(({ duration, remainingMs }) => duration === 'session' && remainingMs === null))
       assert.equal(submit('检查系统信息').kind, 'success')
       await send({ action: 'revoke', id: active.find(({ deviceId }) => deviceId === a).id })
+      assert.deepEqual(visibleToolNames(first), [])
+      assert.deepEqual(visibleToolNames(second), [toolNames.exec])
       t.mock.timers.tick(idleMs + 1)
       assert.equal((await state()).vault, 'unlocked')
       assert.deepEqual(await list(first.id), { devices: [] })
       events.get('agent/disposed')({ agent: { ...second } })
       assert.equal((await list(second.id)).devices.length, 1)
+      assert.deepEqual(visibleToolNames(second), [toolNames.exec])
       events.get('agent/disposed')({ agent: second })
+      assert.deepEqual(visibleToolNames(second), [])
       assert.deepEqual(await list(second.id), { devices: [] })
       assert.equal((await state()).grants.find(({ id }) => id === active.find(({ deviceId }) => deviceId === b).id).status, 'session_closed')
       t.mock.timers.tick(idleMs - 1)
@@ -271,16 +343,22 @@ test('SSH composer confines task admission to the live receiving session and sel
       assert.deepEqual(lockedStatus, { vault: 'locked', lock: { state: 'none' }, devices: [], active: true, grants: [], busy: false })
       await send({ action: 'unlock', passphrase })
       await authorize(a, first, { ttlSeconds: 1 })
+      assert.deepEqual(visibleToolNames(first), [toolNames.exec])
       t.mock.timers.tick(1000)
       assert.equal((await state()).grants[0].status, 'expired')
+      assert.deepEqual(visibleToolNames(first), [])
       await send({ ...sessionGrant, confirmSession: true })
+      assert.deepEqual(visibleToolNames(first), [toolNames.exec])
       await send({ action: 'lock' })
+      assert.deepEqual(visibleToolNames(first), [])
       assert.deepEqual(await list(first.id), { devices: [] })
       assert.equal((await state()).grants[0].status, 'vault_locked')
       await send({ action: 'unlock', passphrase })
       await send({ ...sessionGrant, confirmSession: true })
+      assert.deepEqual(visibleToolNames(first), [toolNames.exec])
       await dispose()
-      assert.equal(tools.size, 0)
+      assert.deepEqual(visibleToolNames(first), [])
+      assert.deepEqual(visibleToolNames(second), [])
       apply(ctx, { device: { get: () => ({}) } })
       assert.deepEqual(await authorizationStatus(first.id), { vault: 'locked', lock: { state: 'none' }, devices: [], active: true, grants: [], busy: false })
       assert.deepEqual((await state()).grants, [])
@@ -480,7 +558,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         const device = (await state()).devices.find((device) => device.label === 'Shell 超时测试')
         await authorize(device.id, first)
         const session = (await state()).grants.find(({ deviceId }) => deviceId === device.id).id
-        const runShell = (args) => tools.get(toolNames.exec).tool.execute({ session, command: 'pwd', ...args }, {
+        const runShell = (args) => toolsService.get(toolNames.exec, first).execute({ session, command: 'pwd', ...args }, {
           agent: first, signal: AbortSignal.timeout(5000),
         })
         for (const [args, cwd] of [[{}, '/home/fixture'], [{ workdir: '' }, '/home/fixture'], [{ workdir: '/tmp/my dir' }, '/tmp/my dir']]) {
@@ -526,7 +604,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         for (const timeoutMs of [undefined, 120_000]) {
           expire = undefined
           const delivered = once(received, 'complete', { signal: AbortSignal.timeout(5000) })
-          const tool = tools.get(toolNames.exec).tool
+          const tool = toolsService.get(toolNames.exec, first)
           execution = tool.execute({ session, command: 'timeout-test', ...(timeoutMs === undefined ? {} : { timeoutMs }) }, { agent: first, signal: controller.signal })
           await delivered
           assert.equal(expire?.delay, timeoutMs ?? 30_000)
@@ -647,9 +725,10 @@ test('SSH composer confines task admission to the live receiving session and sel
           return (await state()).grants.find(({ deviceId, status }) => deviceId === device.id && status === 'active')
         }
         let grant = await createGrant()
+        captureVisibleTools(first)
         const preview = () => ({ action: 'previewDirectory', id: grant.id })
         const revoke = () => send({ action: 'revoke', id: grant.id })
-        const run = (name, args = {}, agent = first, signal = AbortSignal.timeout(20000)) => tools.get(toolNames[name]).tool.execute({ session: grant.id, ...args }, {
+        const run = (name, args = {}, agent = first, signal = AbortSignal.timeout(20000)) => (toolsService.get(toolNames[name], agent) ?? capturedTools.get(toolNames[name])).execute({ session: grant.id, ...args }, {
           agent, signal, callId: 'fixture-call',
         })
         const expectEntries = (result, entries) => {
@@ -658,15 +737,10 @@ test('SSH composer confines task admission to the live receiving session and sel
           assert.deepEqual(result.entries.toSorted((a, b) => a.name.localeCompare(b.name)), entries)
         }
         assert.equal(grant.includeSubdirectories, false)
-        assert(tools.get(toolNames.list).when({ agent: first }))
-        assert(!tools.get(toolNames.exec).when({ agent: first }))
-        assert(!tools.get(toolNames.list).when({ agent: second }))
+        assert.deepEqual(visibleToolNames(first), transferToolNames)
+        assert.deepEqual(visibleToolNames(second), [])
         assert.equal((await run('list', {}, second)).status, 'not_authorized')
         const localSource = { workspacePath: '@"docs/my report.bin"' }
-        assert(tools.get(toolNames.verify).when({ agent: first }))
-        assert(tools.get(toolNames.replace).when({ agent: first }))
-        assert(!tools.get(toolNames.verify).when({ agent: second }))
-        assert(!tools.get(toolNames.replace).when({ agent: second }))
         assert.equal((await run('verify', { ...localSource, name: 'root.txt' }, second)).status, 'not_authorized')
         assert.equal((await run('replace', { name: 'root.txt', attachment: source.name }, second)).status, 'not_authorized')
         assert.equal((await run('replace', { name: 'reports/summary.txt', attachment: source.name })).status, 'subdirectories_not_allowed')
@@ -736,7 +810,7 @@ test('SSH composer confines task admission to the live receiving session and sel
         await revoke()
         assert.equal((await send(preview())).status, 'revoked')
         assert.deepEqual((await run('list')).entries, [])
-        assert(!tools.get(toolNames.list).when({ agent: first }))
+        assert.deepEqual(visibleToolNames(first), [])
 
         grant = await createGrant({ includeSubdirectories: true })
         assert.equal(grant.includeSubdirectories, true)
@@ -1042,6 +1116,11 @@ test('SSH composer confines task admission to the live receiving session and sel
     })
   } finally {
     await dispose()
+    assert.deepEqual(visibleToolNames(first), [])
+    assert.deepEqual(visibleToolNames(second), [])
+    await firstScope.dispose()
+    await secondScope.dispose()
+    await toolsRoot.fiber.dispose()
     await connectionRoot.fiber.dispose()
     assert(directory.startsWith(join(tmpdir(), 'ssh-composer-test-')))
     await rm(directory, { recursive: true, force: true })

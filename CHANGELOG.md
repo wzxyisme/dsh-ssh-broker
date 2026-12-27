@@ -1,5 +1,10 @@
 # 变更日志 / Changelog
 
+## 0.7.9
+
+- 放宽 `engines.dsh` 兼容范围为 `>=0.2.2-rc.5 <0.5.0-0`（覆盖 DSH `0.2.x`、`0.3.x` 与 `0.4.x`，排除尚未验证的 `0.5.0`），并在隔离 Docker 环境中完成 DSH `0.4.0-rc.1`（Node `26.15.1`）安装、全量测试与 `dsh web` 启动冒烟验证。
+- 改为通过 `agent.ctx.tools.register(tool)`（单参契约）按会话授权动态注册/注销 SSH 与 SFTP 工具，修复 DSH `0.3.x` / `0.4.x` 移除 `ctx.tools.register` 的 `{ when }` 参数后工具 schema 在未授权会话中仍常驻暴露的问题；同会话多设备授权共享注册、撤销/到期/锁库/会话关闭/卸载时自动注销，并保留 `perform()` 运行时校验。
+
 ## 0.7.8
 
 - 修复在 DSH `0.2.3-alpha.4` 及 `0.3.0-rc.1` 上管理接口返回 `403` 导致无法查看凭据库状态或输入口令解锁的问题：不再重复校验 `browserPeer` 与仅限回环的 `Origin`，改由 DSH `ctx.connection.fetch.register` 执行来源与 `owner` Peer 鉴权。
