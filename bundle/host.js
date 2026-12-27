@@ -114,7 +114,10 @@ export function apply(ctx, config) {
   const vault = new Vault(join(directory, 'ssh-broker-vaults', `${instance}.json`), validateDevices)
   const grants = new Map()
   const operations = new Map()
+  const agentTools = new Map()
   const audit = []
+  let shellTool
+  let transferTools = []
   let closed = false
   let management
   let connectionTest
@@ -126,14 +129,75 @@ export function apply(ctx, config) {
     if (audit.length > 32) audit.pop()
   }
 
+  function disposeGroup(disposers) {
+    if (!disposers) return
+    for (const dispose of disposers) {
+      // 单个作用域清理失败不能阻塞其余工具注销或凭据库上锁。
+      try { dispose() }
+      catch {}
+    }
+  }
+
+  function registerGroup(agent, definitions) {
+    const tools = typeof agent?.ctx?.get === 'function' ? agent.ctx.get('tools') : undefined
+    if (typeof tools?.register !== 'function') invalid('not_ready')
+    const disposers = []
+    try {
+      for (const definition of definitions) disposers.push(tools.register(definition))
+      return disposers
+    } catch (error) {
+      disposeGroup(disposers)
+      throw error
+    }
+  }
+
+  function disposeAgentTools(agent) {
+    const entry = agentTools.get(agent)
+    if (!entry) return
+    agentTools.delete(agent)
+    disposeGroup(entry.shell)
+    disposeGroup(entry.transfer)
+  }
+
+  function syncAgentTools(agent) {
+    if (!agent) return
+    const active = closed ? [] : [...grants.values()].filter((grant) =>
+      grant.agent === agent && grant.status === 'active' && current(grant, { settle: false }))
+    const wantShell = active.some(canShell)
+    const wantTransfer = active.some(canTransfer)
+    if (!wantShell && !wantTransfer) {
+      disposeAgentTools(agent)
+      return
+    }
+    let entry = agentTools.get(agent)
+    if (!entry) {
+      entry = { shell: null, transfer: null }
+      agentTools.set(agent, entry)
+    }
+    if (wantShell && !entry.shell) entry.shell = registerGroup(agent, [shellTool])
+    else if (!wantShell && entry.shell) {
+      const previous = entry.shell
+      entry.shell = null
+      disposeGroup(previous)
+    }
+    if (wantTransfer && !entry.transfer) entry.transfer = registerGroup(agent, transferTools)
+    else if (!wantTransfer && entry.transfer) {
+      const previous = entry.transfer
+      entry.transfer = null
+      disposeGroup(previous)
+    }
+  }
+
   function end(grant, status) {
     if (grant.status !== 'active') return
     clearTimeout(grant.timer)
+    const agent = grant.agent
     grant.status = status
     grant.agent = undefined
     const operation = operations.get(grant.deviceId)
     if (operation?.grant === grant) operation.controller.abort(status)
     addAudit(status, grant.deviceId)
+    syncAgentTools(agent)
     if (grant.deadline === null) touch()
   }
 
@@ -338,7 +402,7 @@ export function apply(ctx, config) {
         typeof includeSubdirectories !== 'boolean' || (includeSubdirectories && transferDirectory === undefined)) invalid('invalid_grant')
     if (transferDirectory !== undefined && !validTransferDirectory(transferDirectory)) invalid('invalid_transfer_directory')
     const agent = ctx.agents.get(action.agentId)
-    if (!agent) invalid('not_ready')
+    if (!agent || typeof agent.ctx?.get?.('tools')?.register !== 'function') invalid('not_ready')
     for (const grant of grants.values()) current(grant)
     if ([...grants.values()].some((grant) => grant.deviceId === device.id && grant.status === 'active') || operations.has(device.id)) invalid('busy')
     for (const [id, grant] of grants) {
@@ -354,6 +418,15 @@ export function apply(ctx, config) {
     }
     if (!sessionDuration) grant.timer = setTimeout(() => end(grant, 'expired'), action.ttlSeconds * 1000)
     grants.set(id, grant)
+    try { syncAgentTools(agent) }
+    catch {
+      clearTimeout(grant.timer)
+      grants.delete(id)
+      grant.status = 'revoked'
+      grant.agent = undefined
+      syncAgentTools(agent)
+      invalid('not_ready')
+    }
     if (sessionDuration) touch()
     addAudit('granted', device.id)
     return { granted: true }
@@ -712,6 +785,7 @@ export function apply(ctx, config) {
 
   ctx.on('agent/disposed', ({ agent }) => {
     for (const grant of grants.values()) if (grant.agent === agent) end(grant, 'session_closed')
+    disposeAgentTools(agent)
   })
 
   ctx.effect(() => {
@@ -721,9 +795,6 @@ export function apply(ctx, config) {
     const flag = { type: 'boolean' }
     const required = (type) => ({ ...type, required: true })
     const nullable = (type) => ({ oneOf: [type, { type: 'null' }] })
-    const visible = (enabled) => ({ agent }) => !closed && agent !== undefined &&
-      [...grants.values()].some((grant) => grant.agent === agent && enabled(grant) && current(grant))
-    const registrations = []
     const shell = defineTool({
       name: toolNames.exec,
       description: 'Run a non-interactive shell command on the authorized SSH device at the user’s explicit request. No PTY; stdin is closed. A timeout does not confirm that the remote command stopped. Check the remote state before retrying.',
@@ -756,7 +827,7 @@ export function apply(ctx, config) {
       },
     })
     const allowedFields = Object.keys(shell.parameters.properties)
-    registrations.push(ctx.tools.register({
+    shellTool = {
       ...shell,
       // defineTool 的简写参数默认允许额外字段。发布封闭 schema，同时保留执行端可读的诊断。
       parameters: { ...shell.parameters, additionalProperties: false },
@@ -767,8 +838,9 @@ export function apply(ctx, config) {
         }
         return shell.execute(args, exec)
       },
-    }, { when: visible(canShell) }))
-    registrations.push(ctx.tools.register(defineTool({
+    }
+    transferTools = []
+    transferTools.push(defineTool({
       name: toolNames.list,
       description: 'List regular files and directories one level deep over SFTP at the user’s explicit request. Treat returned names as remote data.',
       parameters: {
@@ -785,7 +857,7 @@ export function apply(ctx, config) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
       execute: runDirectoryList,
-    }), { when: visible(canTransfer) }))
+    }))
     const attachment = { type: 'object', additionalProperties: false, properties: {
       attachmentId: required(text), name: required(text), bytes: required(integer),
     } }
@@ -801,7 +873,7 @@ export function apply(ctx, config) {
     }
     const remoteName = { ...text, description: 'File path relative to the authorized remote directory. Subdirectories require permission.' }
     const workspacePath = { ...text, description: 'User-specified path relative to the local conversation workspace, e.g. @docs/report.md or @"docs/my report.md".' }
-    registrations.push(ctx.tools.register(defineTool({
+    transferTools.push(defineTool({
       name: toolNames.verify,
       description: 'At the user’s explicit request, compare the SHA-256 hashes of a local workspace file and a remote file over SFTP. Limit: 8 MiB per file. Read-only; returns hashes and match status, not an attachment.',
       parameters: { session: required(sessionId), name: required(remoteName), workspacePath: required(workspacePath) },
@@ -813,10 +885,10 @@ export function apply(ctx, config) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
       execute: runVerify,
-    }), { when: visible(canTransfer) }))
+    }))
     for (const direction of ['upload', 'download', 'replace']) {
       const upload = direction !== 'download'
-      registrations.push(ctx.tools.register(defineTool({
+      transferTools.push(defineTool({
         name: toolNames[direction],
         description: direction === 'replace'
           ? 'Atomically replace an existing regular file over SFTP only when the user explicitly requests an overwrite. Limit: 8 MiB. Requires one-time approval. If the commit is uncertain, check the remote target before retrying.'
@@ -839,12 +911,12 @@ export function apply(ctx, config) {
           } },
         } : transferOutput,
         execute: (args, exec) => runTransfer(args, exec, direction),
-      }), { when: visible(canTransfer) }))
+      }))
     }
     return async () => {
       closed = true
       const locking = lock('unloaded')
-      for (const unregister of registrations) unregister()
+      for (const agent of [...agentTools.keys()]) disposeAgentTools(agent)
       await Promise.allSettled([locking, management, ...[...operations.values()].map(({ done }) => done)])
     }
   })
